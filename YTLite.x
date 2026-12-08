@@ -552,6 +552,13 @@ static __weak MLPIPController *gYTLPipWatchTarget;
 static uint32_t gYTLPipWatchGen;
 static NSString *gYTLPipWatchPrev;
 static NSUInteger gYTLPipWatchN;
+// Wall clock at didStart. The "t+Ns" label USED to be (sample count x interval), which quietly
+// assumes every tick fired on schedule -- and they do not: a backgrounded app gets its timers
+// throttled, which is exactly the state PiP runs in. On the 11-15 freeze that arithmetic printed
+// "t+54s" for a sample the log itself timestamps 73s after didStart, a ~40% under-report, and it
+// cost an analysis pass before the raw timestamps settled it. Measure against the same [NSDate
+// date] clock ytlPipEvent stamps lines with, so a label can never disagree with the line it is on.
+static NSTimeInterval gYTLPipWatchT0;
 static const NSTimeInterval kYTLPipWatchInterval = 2.0;
 
 static void ytlPipWatchFire(uint32_t gen);
@@ -569,14 +576,14 @@ static void ytlPipWatchFire(uint32_t gen) {
         if (![s pictureInPictureActive]) { ytlPipEvent(@"watch: PiP no longer active -- stopping"); return; }
         gYTLPipWatchN++;
         NSString *sig = ytlPipLayerHealth(s);
-        double age = (double)gYTLPipWatchN * kYTLPipWatchInterval;
+        double age = [NSDate timeIntervalSinceReferenceDate] - gYTLPipWatchT0;
         if (!gYTLPipWatchPrev) {
             ytlPipEvent([NSString stringWithFormat:@"watch t+%.0fs first   %@", age, sig]);
             gYTLPipWatchPrev = sig;
         } else if (![sig isEqualToString:gYTLPipWatchPrev]) {
             ytlPipEvent([NSString stringWithFormat:@"watch t+%.0fs CHANGED %@", age, sig]);
             gYTLPipWatchPrev = sig;
-        } else if (gYTLPipWatchN % 15 == 0) {         // heartbeat every 30s so a silent log still proves the watch ran
+        } else if (gYTLPipWatchN % 15 == 0) {         // heartbeat every 15 TICKS (>=30s, more when throttled) so a silent log still proves the watch ran
             ytlPipEvent([NSString stringWithFormat:@"watch t+%.0fs steady  %@", age, sig]);
         }
     } @catch (__unused id e) {}
@@ -587,6 +594,7 @@ static void ytlPipWatchStart(MLPIPController *pip) {
     if (!ytlBool(@"pipDiagLog") || !pip) return;
     gYTLPipWatchTarget = pip;
     gYTLPipWatchN = 0;
+    gYTLPipWatchT0 = [NSDate timeIntervalSinceReferenceDate];
     // Sample at t+0 rather than waiting for the first tick, and SAY SO when the window came up on
     // a layer that is not ready to draw. That is the whole bug in one line: hamReady=0 here means
     // PiP is showing whatever stale frame the layer still held when the app was backgrounded --
@@ -606,7 +614,8 @@ static void ytlPipWatchStart(MLPIPController *pip) {
 
 static void ytlPipWatchStop(NSString *why) {
     if (!gYTLPipWatchTarget) return;
-    ytlPipEvent([NSString stringWithFormat:@"watch: stopped (%@) after %lu samples", why, (unsigned long)gYTLPipWatchN]);
+    ytlPipEvent([NSString stringWithFormat:@"watch: stopped (%@) after %lu samples / %.0fs", why,
+                 (unsigned long)gYTLPipWatchN, [NSDate timeIntervalSinceReferenceDate] - gYTLPipWatchT0]);
     gYTLPipWatchGen++;                                 // invalidates any in-flight dispatch_after
     gYTLPipWatchTarget = nil;
     gYTLPipWatchPrev = nil;
