@@ -1248,7 +1248,8 @@ static BOOL ytlRotationLockActive(YTAppViewControllerImpl *appVC) {
 // poke it from different threads. Deduped: adding a video twice is a no-op.
 @interface YTLQueueManager : NSObject
 + (instancetype)shared;
-- (BOOL)enqueue:(NSString *)videoID;   // NO if already present
+- (BOOL)enqueue:(NSString *)videoID;       // append ("play last"); NO if already present
+- (BOOL)enqueueNext:(NSString *)videoID;  // jump the line ("play next"); promotes if already queued
 - (BOOL)contains:(NSString *)videoID;
 - (void)remove:(NSString *)videoID;
 - (NSString *)dequeue;                 // next video ID (removed), or nil if empty
@@ -1274,6 +1275,17 @@ static BOOL ytlRotationLockActive(YTAppViewControllerImpl *appVC) {
     @synchronized (self) {
         if ([_ids containsObject:videoID]) return NO;
         [_ids addObject:videoID];
+    }
+    return YES;
+}
+- (BOOL)enqueueNext:(NSString *)videoID {
+    if (!videoID.length) return NO;
+    @synchronized (self) {
+        // Already queued? PROMOTE it instead of refusing. "Play next" on something sitting at
+        // position 7 is a reorder request, not a duplicate add -- returning NO there (the way
+        // -enqueue: does) would look like the row simply did nothing.
+        [_ids removeObject:videoID];
+        [_ids insertObject:videoID atIndex:0];
     }
     return YES;
 }
@@ -2161,13 +2173,215 @@ void autoSkipShorts(YTPlayerViewController *self, YTSingleVideoController *video
 }
 %end
 
+// -- MENU ITEM VISIBILITY: kill YouTube's own (upsell) queue rows -------------
+//
+// Why this exists: with enableQueue on we APPEND our own working "Add to queue" / "View queue"
+// rows to the very same sheet (see ytlInjectQueueActions). YouTube's native queue rows are the
+// PREMIUM UPSELL ones -- for a non-Premium account the server ships them with an upsell command
+// inside a generic YTICommand, so tapping one gets you a sales pitch, not a queue (AGENTS.md §6).
+// Leave both in and the menu shows two identically-titled rows, one of which lies. Suppress theirs.
+//
+// Matched on ICON TYPE, never on title: titles are localised and the server rewords them freely.
+//
+// The three menu-item renderers (service / conditional-service / navigation) are separate
+// GPBMessage subclasses that merely HAPPEN to share `icon` and `text`. The old hook typed its
+// argument as YTIMenuConditionalServiceItemRenderer and read .icon straight off it, which works
+// only by that coincidence; ask the object instead so a renderer we did not anticipate degrades
+// to "no icon" rather than messaging a selector it does not have.
+static int ytlMenuIconType(id renderer) {
+    if (![renderer respondsToSelector:@selector(icon)]) return -1;
+    YTIIcon *icon = [(YTIMenuServiceItemRenderer *)renderer icon];
+    if (![icon respondsToSelector:@selector(iconType)]) return -1;
+    return (int)icon.iconType;
+}
+
+// Only ever called from inside YTLDBG, which compiles to nothing in release -- hence the explicit
+// unused attribute, or -Werror,-Wunused-function fails the release build.
+__attribute__((unused)) static NSString *ytlMenuItemText(id renderer) {
+    if (![renderer respondsToSelector:@selector(text)]) return nil;
+    YTIFormattedString *s = [(YTIMenuServiceItemRenderer *)renderer text];
+    return [s respondsToSelector:@selector(stringWithFormattingRemoved)] ? [s stringWithFormattingRemoved] : nil;
+}
+
+// Dump EVERY row of a menu, whatever renderer type it is.
+//
+// The per-item visibility logs below only see items that actually reach a visibility callback, and
+// they see them one at a time with no grouping. This prints the whole menu in one block at build
+// time, which is what you want when hunting an icon number: open the ⋯ menu once, read one block.
+//
+// Menu rows arrive wrapped in YTIMenuItemSupportedRenderers, a protobuf ONEOF with ten cases
+// (service / navigation / conditional-service / conditional-navigation / toggle-service /
+// placeholder / element / three unplugged). Two traps:
+//
+//   1. PoomSmart's YTIMenuItemSupportedRenderers.h declares only three of the ten and NONE of the
+//      has-flags, so this reads by KVC rather than by property. No header edit, and a case that
+//      disappears next version degrades to a skipped row instead of a compile error.
+//   2. Reading a GPB oneof field that is NOT the set case returns a DEFAULT-CONSTRUCTED EMPTY
+//      message, not nil -- so "first non-nil sub-renderer wins" silently picks the wrong case and
+//      reports iconType 0 for everything. The has-flag is the only honest discriminator.
+//
+// Rows whose icon we cannot read (elementRenderer is EML, not a typed item) still print, with a
+// truncated protobuf description, so nothing in the menu is invisible to the trace.
+// Capitalised oneof case names: "has%@" and the lowercase-first value key derive from these.
+static NSArray<NSString *> *ytlMenuItemCases(void) {
+    return @[@"MenuServiceItemRenderer", @"MenuNavigationItemRenderer",
+             @"MenuConditionalServiceItemRenderer", @"MenuConditionalNavigationItemRenderer",
+             @"ToggleMenuServiceItemRenderer", @"MenuPlaceholderItemRenderer", @"ElementRenderer"];
+}
+
+// Pull the set oneof case out of a YTIMenuItemSupportedRenderers wrapper. See ytlDumpMenuRenderers
+// for the two traps this exists to dodge (partial header, and empty-message-not-nil oneof reads).
+static id ytlUnwrapMenuItem(id wrapper, NSString **matchedOut) {
+    for (NSString *c in ytlMenuItemCases()) {
+        NSNumber *has = ytlSafeValueForKey(wrapper, [NSString stringWithFormat:@"has%@", c],
+                                           @"replaceNativeQueue", YTL_SITE);
+        if (![has boolValue]) continue;
+        NSString *key = [[[c substringToIndex:1] lowercaseString] stringByAppendingString:[c substringFromIndex:1]];
+        if (matchedOut) *matchedOut = c;
+        return ytlSafeValueForKey(wrapper, key, @"replaceNativeQueue", YTL_SITE);
+    }
+    return nil;
+}
+
+static void ytlDumpMenuRenderers(id renderers) {
+#if defined(YTL_POST_DEBUG)
+    if (![renderers isKindOfClass:[NSArray class]]) return;
+    YTLDBG(@"menu-dump: ---- %lu row(s) ----", (unsigned long)[renderers count]);
+    NSUInteger i = 0;
+    for (id wrapper in renderers) {
+        NSString *matched = nil;
+        id item = ytlUnwrapMenuItem(wrapper, &matched);
+        int icon = ytlMenuIconType(item);
+        if (icon >= 0) {
+            YTLDBG(@"menu-dump: [%lu] icon=%d text=%@ case=%@", (unsigned long)i, icon,
+                   ytlMenuItemText(item), matched);
+        } else {
+            // No readable icon: say so and show the raw protobuf so the row is still identifiable.
+            NSString *d = [(item ?: wrapper) description];
+            if (d.length > 400) d = [[d substringToIndex:400] stringByAppendingString:@"…"];
+            YTLDBG(@"menu-dump: [%lu] icon=?  case=%@ raw=%@", (unsigned long)i, matched ?: @"(unknown)", d);
+        }
+        i++;
+    }
+#else
+    (void)renderers;
+#endif
+}
+
+// The icon types belonging to YouTube's native queue rows, read off the device (menu-dump trace,
+// YouTube 21.36.6, 2026-12-08). Only 251 is documented -- YTIcon.h is a 123-line hand-curated
+// subset, and the binary carries the enum as a bare int with its value names stripped, so a
+// strings sweep for ADD_TO_QUEUE / QUEUE_LAST finds nothing. 63 and 895 exist ONLY because the
+// trace printed them; do not "tidy" them into a guess, and re-run the trace if a YouTube update
+// makes the rows reappear.
+//
+//   251  Play next in queue   (YT_QUEUE_PLAY_NEXT -- the one name YTIcon.h has)
+//    63  Play last in queue
+//   895  Play last in queue   <- SAME LABEL, DIFFERENT ICON
+//
+// That last pair is the trap. YouTube ships the same logical row MORE THAN ONCE as competing
+// YTIMenuConditionalServiceItemRenderer variants and lets the visibility handler pick one, so a
+// 13-renderer menu renders as 9 rows. "Play on different device" does it too (242 twice, same
+// icon); "Play last in queue" does it with two DIFFERENT icon numbers. Match only one and the row
+// still shows up roughly half the time, which reads as "the fix is flaky" rather than "incomplete".
+//
+// Verified against the same trace: no icon number in the menu carries two different labels, so
+// matching on these three cannot eat an unrelated row. All three arrive as conditional-service
+// renderers, i.e. on shouldShowServiceItemRenderer:; the navigation hook never sees them and is
+// kept for the trace.
+static const int kYTLNativeQueueIcons[] = { YT_QUEUE_PLAY_NEXT, 63, 895 };
+
+// Survival of each CONDITIONAL renderer, in callback order, for the current menu. Written by the
+// visibility hooks, reset before %orig in actionsForRenderers:, replayed by ytlQueueRowInsertIndex.
+// Nil outside a menu build, where -addObject: is a harmless no-op that trips the desync guard.
+static NSMutableArray<NSNumber *> *gYTLMenuVisibility;
+
+static BOOL ytlIsNativeQueueRow(id renderer) {
+    int icon = ytlMenuIconType(renderer);
+    if (icon < 0) return NO;
+    for (size_t i = 0; i < sizeof(kYTLNativeQueueIcons) / sizeof(kYTLNativeQueueIcons[0]); i++)
+        if (icon == kYTLNativeQueueIcons[i]) return YES;
+    return NO;
+}
+
+// Suppress only when OUR queue is actually there to replace it -- hiding YouTube's row while
+// enableQueue is off would just delete a menu entry and give nothing back.
+// Native icon images, lifted from the very rows we are about to hide.
+//
+// Guessing asset names did NOT work: ytlMenuIcon fell through every candidate
+// ("ic_queue_play_next", "ic_add_to_queue", "youtube_outline/list_queue_24pt", ...) to an SF
+// symbol, which is exactly why our rows looked foreign next to YouTube's. The names exist as
+// strings in the binary but are not what YTImageNamed resolves.
+//
+// So stop guessing: YTIIcon renders its own image, so ask the renderer we are suppressing. The
+// result is pixel-identical to what YouTube would have drawn, needs no asset name, and cannot
+// drift when the asset catalogue is reorganised.
+//
+// Ordering works out for free: the visibility callbacks run INSIDE %orig of actionsForRenderers:,
+// and we inject AFTER %orig returns -- so the cache is warm for the very menu being built. Worst
+// case (an icon we never saw suppressed) falls back to the old name/SF path.
+static NSMutableDictionary<NSNumber *, UIImage *> *gYTLNativeQueueIcons;
+
+static void ytlCacheNativeQueueIcon(id renderer) {
+    int type = ytlMenuIconType(renderer);
+    if (type < 0) return;
+    if (!gYTLNativeQueueIcons) gYTLNativeQueueIcons = [NSMutableDictionary dictionary];
+    if (gYTLNativeQueueIcons[@(type)]) return;                  // first capture wins; images are stable
+    if (![renderer respondsToSelector:@selector(icon)]) return;
+    YTIIcon *icon = [(YTIMenuServiceItemRenderer *)renderer icon];
+    UIImage *img = nil;
+    if ([icon respondsToSelector:@selector(iconImageWithSelected:)]) img = [icon iconImageWithSelected:NO];
+    if (!img && [icon respondsToSelector:@selector(iconImageWithColor:)]) img = [icon iconImageWithColor:UIColor.labelColor];
+    if (!img) { YTLDBG(@"queue-icon: type=%d rendered NO image", type); return; }
+    gYTLNativeQueueIcons[@(type)] = img;
+    YTLDBG(@"queue-icon: cached type=%d size=%@", type, NSStringFromCGSize(img.size));
+}
+
+// Native image for one of our rows, falling back to the old name/SF path. "Play last" is passed
+// BOTH of its icon types (63 and 895) because which one the server sent varies per menu.
+static UIImage *ytlQueueRowIcon(NSArray<NSNumber *> *preferredTypes, NSArray<NSString *> *names, NSString *sf) {
+    for (NSNumber *n in preferredTypes) {
+        UIImage *img = gYTLNativeQueueIcons[n];
+        if (img) return img;
+    }
+    return ytlMenuIcon(names, sf);
+}
+
+static BOOL ytlSuppressNativeQueueRow(id renderer) {
+    if (!ytlBool(@"enableQueue") || !ytlBool(@"replaceNativeQueue")) return NO;
+    if (!ytlIsNativeQueueRow(renderer)) return NO;
+    ytlCacheNativeQueueIcon(renderer);   // steal the icon on the way past
+    // Log the KILL, not just the candidates. A suppressed row leaves no trace of its own -- the
+    // menu-dump prints the renderers going IN, so a successful removal looks identical to a hook
+    // that never ran. This line is the difference between "verified" and "assumed".
+    YTLDBG(@"queue-row: SUPPRESSED icon=%d text=%@", ytlMenuIconType(renderer), ytlMenuItemText(renderer));
+    return YES;
+}
+
 // Remove "Play next in queue" from the menu @PoomSmart (https://github.com/qnblackcat/uYouPlus/issues/1138#issuecomment-1606415080)
 // YT 21.x renamed YTMenuItemVisibilityHandler -> ...HandlerImpl (same method).
 %hook YTMenuItemVisibilityHandlerImpl
 - (BOOL)shouldShowServiceItemRenderer:(YTIMenuConditionalServiceItemRenderer *)renderer {
-    if (ytlBool(@"removePlayNext") && renderer.icon.iconType == 251) {
-        return NO;
-    } return %orig;
+    YTLDBG(@"menu-item: service    icon=%d text=%@ cls=%@",
+           ytlMenuIconType(renderer), ytlMenuItemText(renderer), [renderer class]);
+    BOOL show;
+    if (ytlBool(@"removePlayNext") && renderer.icon.iconType == YT_QUEUE_PLAY_NEXT) show = NO;
+    else if (ytlSuppressNativeQueueRow(renderer)) show = NO;
+    else show = %orig;
+    // Record EVERY outcome, ours and YouTube's alike -- the slot replay needs the full sequence,
+    // and YouTube drops duplicates of its own here too (the 242 pair renders once).
+    [gYTLMenuVisibility addObject:@(show)];
+    return show;
+}
+// Hooked for the trace as much as the removal: we do not yet know which of the two visibility
+// callbacks "Add to queue" arrives on, and an unlogged callback is how a dead hook ships.
+// Selector confirmed on YTMenuItemVisibilityHandlerImpl in the 21.36.6 class-dump.
+- (BOOL)shouldShowNavigationItemRenderer:(id)renderer {
+    YTLDBG(@"menu-item: navigation icon=%d text=%@ cls=%@",
+           ytlMenuIconType(renderer), ytlMenuItemText(renderer), [renderer class]);
+    BOOL show = ytlSuppressNativeQueueRow(renderer) ? NO : %orig;
+    [gYTLMenuVisibility addObject:@(show)];
+    return show;
 }
 %end
 
@@ -2487,9 +2701,83 @@ static NSString *ytlVideoIDForAnchorView(UIView *view) {
     return nil;
 }
 
-// Append our queue row(s) to the action list YTMenuController built for a video's menu.
-// Mirrors the old long-press sheet (Add/Remove + View queue) but sourced from the menu anchor.
-static id ytlInjectQueueActions(id actions, UIView *fromView, id responder) {
+// Where to put our rows so they land where YouTube's queue rows were, rather than at the bottom.
+//
+// The obvious anchor -- find "Save to Watch later" by its _accessibilityIdentifier -- DOES NOT
+// WORK, and the trace says why: at actionsForRenderers: time YouTube's YTActionSheetActions carry
+// neither an identifier nor a title (both read (null); only OUR rows have titles, because we set
+// them). Those ids exist later, which is why the sheet-level removal dict can key on them, but
+// they are not there yet when we need them. Don't re-try the anchor.
+//
+// So compute the slot instead of looking it up. Two facts from the same trace make it exact:
+//
+//   1. The actions array is the renderer array minus the ones that did not survive, IN ORDER.
+//   2. Only CONDITIONAL renderers go through a visibility callback; plain service/navigation
+//      renderers never do (6 callbacks for 13 renderers), so those always survive.
+//
+// and the callbacks arrive in renderer order (observed: 242, 242, 251, 63, 251, 895). So we
+// record each conditional's survival during %orig and replay it against the renderer list, which
+// yields the action index of the first native queue row -- exactly the slot it vacated.
+//
+// gYTLMenuVisibility is reset before %orig and consumed after it; the count guard below is what
+// keeps a desync (a callback for something outside this list, or out of order) from silently
+// producing a wrong index -- it falls back to appending, which is the old behaviour.
+static BOOL ytlRendererIsConditional(id wrapper) {
+    for (NSString *c in @[@"hasMenuConditionalServiceItemRenderer", @"hasMenuConditionalNavigationItemRenderer"]) {
+        NSNumber *has = ytlSafeValueForKey(wrapper, c, @"enableQueue", YTL_SITE);
+        if ([has boolValue]) return YES;
+    }
+    return NO;
+}
+
+static NSUInteger ytlQueueRowInsertIndex(id renderers, NSUInteger fallback) {
+    if (![renderers isKindOfClass:[NSArray class]]) return fallback;
+    NSUInteger conditionals = 0;
+    for (id w in renderers) if (ytlRendererIsConditional(w)) conditionals++;
+    if (conditionals != gYTLMenuVisibility.count) {
+        YTLDBG(@"queue-slot: DESYNC %lu conditional renderer(s) vs %lu recorded -- appending",
+               (unsigned long)conditionals, (unsigned long)gYTLMenuVisibility.count);
+        return fallback;
+    }
+    NSUInteger cursor = 0, actionIdx = 0;
+    for (id w in renderers) {
+        BOOL conditional = ytlRendererIsConditional(w);
+        BOOL survived = conditional ? [gYTLMenuVisibility[cursor++] boolValue] : YES;
+        if (ytlIsNativeQueueRow(ytlUnwrapMenuItem(w, NULL))) {
+            YTLDBG(@"queue-slot: first native queue row -> action index %lu", (unsigned long)actionIdx);
+            return actionIdx;
+        }
+        if (survived) actionIdx++;
+    }
+    YTLDBG(@"queue-slot: no native queue row in this menu -- appending");
+    return fallback;
+}
+
+// Companion to the menu-dump: that one prints the renderers going IN, this prints the actions
+// coming OUT, which is the list our rows are actually positioned within. Without it, "the row
+// landed in the wrong place" has no evidence behind it but a screenshot.
+static void ytlDumpMenuActions(NSArray *actions) {
+#if defined(YTL_POST_DEBUG)
+    NSUInteger i = 0;
+    for (id a in actions) {
+        // Log BOTH the ivar and the public property. The anchor lookup read the ivar and found
+        // nothing, so the open question is whether the identifier is simply not assigned yet at
+        // actionsForRenderers: time (it demonstrably IS set later, since the sheet-level removal
+        // dict keys on it) or lives somewhere else on the action.
+        YTLDBG(@"menu-action: [%lu] cls=%@ ivar=%@ prop=%@ title=%@", (unsigned long)i++, [a class],
+               ytlSafeValueForKey(a, @"_accessibilityIdentifier", @"enableQueue", YTL_SITE),
+               [a respondsToSelector:@selector(accessibilityIdentifier)] ? [a accessibilityIdentifier] : @"(n/a)",
+               ytlSafeValueForKey(a, @"title", @"enableQueue", YTL_SITE));
+    }
+#else
+    (void)actions;
+#endif
+}
+
+// Inject our queue rows into the action list YTMenuController built for a video's menu, standing
+// in for the native (upsell) rows that ytlSuppressNativeQueueRow removed -- same two verbs, same
+// place in the sheet, except ours actually queue something.
+static id ytlInjectQueueActions(id actions, id renderers, UIView *fromView, id responder) {
     if (!ytlBool(@"enableQueue") || ![actions isKindOfClass:[NSArray class]]) return actions;
     NSString *videoID = ytlVideoIDForAnchorView(fromView);
     YTLDBG(@"menu-queue: fromView=%@ videoID=%@", [fromView class], videoID);
@@ -2499,24 +2787,49 @@ static id ytlInjectQueueActions(id actions, UIView *fromView, id responder) {
     if (!responder) responder = [%c(YTUIUtils) topViewControllerForPresenting];
     NSMutableArray *out = [actions mutableCopy];
 
+    // One toast shape for both verbs: the count is what tells you it worked.
+    void (^toast)(NSString *) = ^(NSString *key) {
+        NSString *msg = [NSString stringWithFormat:@"%@ (%lu)", LOC(key), (unsigned long)q.count];
+        [[%c(YTToastResponderEvent) eventWithMessage:msg infoType:0 duration:0.8 firstResponder:responder] send];
+    };
+
+    NSMutableArray *rows = [NSMutableArray array];
+
+    // "Play next" is offered even when the video is ALREADY queued, because there it means
+    // promote-to-front (see -enqueueNext:), which is a thing you genuinely want on a long queue.
+    [rows addObject:[%c(YTActionSheetAction) actionWithTitle:LOC(@"QueuePlayNext")
+        iconImage:ytlQueueRowIcon(@[@(YT_QUEUE_PLAY_NEXT)], @[@"ic_queue_play_next", @"youtube_outline_experimental/queue_24pt"], @"text.insert") style:0 handler:^{
+        [q enqueueNext:videoID];
+        if (ytlVideoIsActive()) gYTLQueueEngaged = YES;   // auto-continue only if something's already playing
+        toast(@"QueuedPlayNext");
+    }]];
+
     if ([q contains:videoID]) {
-        [out addObject:[%c(YTActionSheetAction) actionWithTitle:LOC(@"RemoveFromQueue") iconImage:ytlMenuIcon(@[@"ic_remove_circle_outline"], @"minus.circle") style:0 handler:^{
+        [rows addObject:[%c(YTActionSheetAction) actionWithTitle:LOC(@"RemoveFromQueue") iconImage:ytlMenuIcon(@[@"ic_remove_circle_outline"], @"minus.circle") style:0 handler:^{
             [q remove:videoID];
         }]];
     } else {
-        [out addObject:[%c(YTActionSheetAction) actionWithTitle:LOC(@"AddToQueue") iconImage:ytlMenuIcon(@[@"youtube_outline/list_queue_24pt", @"ic_add_to_queue"], @"text.badge.plus") style:0 handler:^{
+        // No "play last" for something already in the list -- it is already somewhere, and a row
+        // that silently no-ops (which is what -enqueue: would do) is worse than no row.
+        [rows addObject:[%c(YTActionSheetAction) actionWithTitle:LOC(@"QueuePlayLast")
+            iconImage:ytlQueueRowIcon(@[@63, @895], @[@"ic_add_to_queue", @"youtube_outline/list_queue_24pt", @"youtube_outline_experimental/queue_last_24pt"], @"text.append") style:0 handler:^{
             [q enqueue:videoID];
-            if (ytlVideoIsActive()) gYTLQueueEngaged = YES;   // auto-continue only if something's already playing
-            NSString *msg = [NSString stringWithFormat:@"%@ (%lu)", LOC(@"AddedToQueue"), (unsigned long)q.count];
-            [[%c(YTToastResponderEvent) eventWithMessage:msg infoType:0 duration:0.8 firstResponder:responder] send];
+            if (ytlVideoIsActive()) gYTLQueueEngaged = YES;
+            toast(@"AddedToQueue");
         }]];
     }
     if (q.count) {
-        [out addObject:[%c(YTActionSheetAction) actionWithTitle:[NSString stringWithFormat:@"%@ (%lu)", LOC(@"ViewQueue"), (unsigned long)q.count] iconImage:ytlMenuIcon(@[@"yt_outline_list_view_24pt", @"youtube_outline/list_view_24pt"], @"list.bullet") style:0 handler:^{
+        [rows addObject:[%c(YTActionSheetAction) actionWithTitle:[NSString stringWithFormat:@"%@ (%lu)", LOC(@"ViewQueue"), (unsigned long)q.count] iconImage:ytlMenuIcon(@[@"yt_outline_list_view_24pt", @"youtube_outline/list_view_24pt"], @"list.bullet") style:0 handler:^{
             ytlPresentQueueViewer();
         }]];
     }
-    YTLDBG(@"menu-queue: appended (contains=%d count=%lu total=%lu)", [q contains:videoID], (unsigned long)q.count, (unsigned long)out.count);
+
+    NSUInteger at = ytlQueueRowInsertIndex(renderers, out.count);
+    [out insertObjects:rows atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(at, rows.count)]];
+    YTLDBG(@"menu-queue: inserted %lu row(s) at %lu (contains=%d count=%lu total=%lu)",
+           (unsigned long)rows.count, (unsigned long)at, [q contains:videoID],
+           (unsigned long)q.count, (unsigned long)out.count);
+    ytlDumpMenuActions(out);
     return out;
 }
 
@@ -2533,9 +2846,17 @@ static id ytlInjectPostActions(id actions, UIView *fromView, id entry);
 // if one calls the other.
 - (id)actionsForRenderers:(id)renderers fromView:(UIView *)view entry:(id)entry shouldLogItems:(BOOL)items firstResponder:(id)responder {
     // Chain both injectors on the one menu choke point. A given menu is either a video's or a
-    // post's, so exactly one appends; the other no-ops (queue finds no video ID / post finds no
+    // post's, so exactly one injects; the other no-ops (queue finds no video ID / post finds no
     // backstage container).
-    return ytlInjectPostActions(ytlInjectQueueActions(%orig, view, responder), view, entry);
+    //
+    // The reset must happen BEFORE %orig, because %orig is what drives the visibility callbacks
+    // that fill gYTLMenuVisibility. Writing it as an argument to the injector call would evaluate
+    // %orig first and leave the previous menu's record in place -- a stale slot, not an obvious
+    // crash, which is the kind of bug that gets blamed on YouTube.
+    gYTLMenuVisibility = [NSMutableArray array];
+    ytlDumpMenuRenderers(renderers);
+    id built = %orig;
+    return ytlInjectPostActions(ytlInjectQueueActions(built, renderers, view, responder), view, entry);
 }
 %end
 

@@ -33,6 +33,7 @@ static NSString *const kDefaultsSuiteName = @"com.dvntm.ytlite";
         @"postManager": @YES,
         @"enableQueue": @YES,
         @"queuePaddles": @YES,
+        @"replaceNativeQueue": @YES,
         @"pipDiagLog": @NO,
         @"pipReentryFix": @YES,
         @"noFeedRotation": @NO
