@@ -22,6 +22,8 @@
 #import "../YouTubeHeader/YTSettingsPickerViewController.h"
 #import "../YouTubeHeader/YTUIUtils.h"
 #import "../YouTubeHeader/YTIMenuConditionalServiceItemRenderer.h"
+#import "../YouTubeHeader/YTIMenuServiceItemRenderer.h"
+#import "../YouTubeHeader/YTIMenuNavigationItemRenderer.h"
 #import "../YouTubeHeader/YTToastResponderEvent.h"
 #import "../YouTubeHeader/YTPageStyleController.h"
 #import "../YouTubeHeader/ASCollectionElement.h"

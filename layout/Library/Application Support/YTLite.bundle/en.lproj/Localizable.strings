@@ -59,6 +59,8 @@
 "EnableQueueDesc" = "Adds a watch queue: use the ⋯ menu on any video to add it, and queued videos play in order automatically when the current one ends. A free reimplementation of the Premium-only queue.";
 "QueuePaddles" = "Queue buttons on player";
 "QueuePaddlesDesc" = "When the queue has items, the player's next/previous paddles drive it on non-playlist videos: next plays the next queued video, previous opens the queue. Turn off to always keep YouTube's native next/previous.";
+"ReplaceNativeQueue" = "Replace YouTube's queue rows";
+"ReplaceNativeQueueDesc" = "Hides YouTube's own \"Play next in queue\" / \"Add to queue\" menu rows, which are Premium upsells that do not queue anything, so only the working rows from this tweak remain. Needs Enable queue on.";
 "PipReentryFix" = "Fix PiP re-entry";
 "PipReentryFixDesc" = "Works around YouTube's intermittent bug where Picture-in-Picture fails to start on a home swipe after you've returned to the app, until the video reloads. Re-arms YouTube's own PiP once the player is ready again. On by default; turn off if PiP misbehaves.";
 "PipDiagLog" = "PiP diagnostic log";
@@ -66,7 +68,9 @@
 "ExportPipLog" = "Export PiP log";
 "ClearPipLog" = "Clear PiP log";
 "PipLogEmpty" = "PiP log is empty";
-"AddToQueue" = "Add to queue";
+"QueuePlayNext" = "Play next in queue";
+"QueuePlayLast" = "Play last in queue";
+"QueuedPlayNext" = "Playing next";
 "AddedToQueue" = "Added to queue";
 "RemoveFromQueue" = "Remove from queue";
 "ClearQueue" = "Clear queue";
