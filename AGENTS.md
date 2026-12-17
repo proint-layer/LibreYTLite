@@ -23,6 +23,7 @@ YTLite.plist        Logos filter — loads only into com.google.ios.youtube
 Makefile            Theos build config
 control             dpkg control (package com.dvntm.ytlite)
 Utils/
+  YTLLog.{h,m}            The logger: levels + categories, os_log + file sink (see §9)
   YTLUserDefaults.{h,m}   Settings store (NSUserDefaults suite) + registerDefaults
   NSBundle+YTLite.{h,m}   ytl_defaultBundle lookup backing LOC()
   Reachability.{h,m}      Network reachability helper (vendored — leave as-is)
@@ -132,11 +133,60 @@ The loop for a new hook / feature / bug fix:
 
 0. **Trace what fires.** Build with `-DYTL_POST_DEBUG` and exercise the flow you care about — the **DYNAMIC-ANALYSIS TRACE** section in `YTLite.x` logs every ELM command (`-[ELMController handleCommand:]`), command-responder-event `send`, and player-overlay insert as `TRACE …` lines (inert passthroughs in release). That map — "tap X → command Y with payload Z" — tells you which dispatcher/callback your feature actually hangs off, so step 1 starts from a real target instead of a guess. Extend the trace section with another choke point if your area isn't covered.
 1. **RE first.** Before writing a `%hook`, confirm the class **and the exact selector** exist in the current binary's dump (§7; grep `-[Class selector]` / `+[Class selector]`). If it's a rename or a class cluster, find the real target. Don't trust an old header, an upstream-inherited hook, or a name that "looks right" — re-derive it. (See `HOOK_AUDIT.md` for what happens when you don't: a pile of silent dead hooks.)
-2. **Instrument.** Put `YTLDBG(...)` at the decision points of the new code — the hook entry (did it fire at all?), the branch taken, the values read, the action taken. Log the *why*, not just "reached here".
+2. **Instrument.** Put a `YTLLogD(...)` / `YTLLogT(...)` call (§9 — picking the level is part of the contract) at the decision points of the new code — the hook entry (did it fire at all?), the branch taken, the values read, the action taken. Log the *why*, not just "reached here".
 3. **Dynamic RE build.** `make clean package DEBUG=0 FINALPACKAGE=1 ADDITIONAL_CFLAGS="-DYTL_POST_DEBUG"`, inject, install.
 4. **Read the log on-device.** `log stream --predicate 'eventMessage CONTAINS "YTLITE"'` (or Console.app filtered on `YTLITE`). Confirm the hook fires and the branches/values are what you expected. **A line you expected but don't see means the hook didn't fire — go back to step 1**, don't paper over it.
-5. **Ship clean.** Rebuild *without* `-DYTL_POST_DEBUG` (`YTLDBG` compiles to nothing) and confirm **0 `[YTLITE]` strings** in the shipped dylib. Leave the `YTLDBG` calls in the source — they cost nothing in release and are the instrumentation for the next change.
+5. **Ship clean.** Rebuild *without* `-DYTL_POST_DEBUG` (Info/Debug/Trace compile to nothing) and confirm **0 `[YTLITE]` strings** in the shipped dylib. Leave the log calls in the source — they cost nothing in release and are the instrumentation for the next change.
 
 Jumping straight to a clean build and asserting "fixed" is exactly how silent dead hooks ship. When in doubt, log it and look.
 
 **Worked example — the ELM subsystem.** `re/ELM_RE.md` maps YouTube's ELM (Element) UI framework (the kebab menu, feed cells, cell long-press menus) and `re/ELMTrace.x` is a dedicated dynamic-validation harness for it (opt-in: `make package ELM_RE=1`; excluded from all normal builds). It also captures a step-1 lesson worth internalizing: **verify argument *types*, not just selectors.** The ELM command object crosses the C++/ObjC boundary as a `const void *` on `ELMController`/`ELMCommandResolver` — hooking it as `(id)` and messaging it crashes. `ipsw class-dump <MachO> --class '^Name$'` gives typed signatures; the plain `--objc` dump does not.
+
+## 9. Logging — the contract
+
+**Every new feature, hook or non-trivial function gets at least one log line.** Not as a favour to the next debugger: as the thing that makes §8's verify step possible at all, and the thing that catches a server-side change *before* a user reports a dead feature. A hook with no log line is a hook nobody can prove fires.
+
+One logger: `Utils/YTLLog.{h,m}`, reached through `YTLite.h`. It replaces the three ad-hoc mechanisms that came before it (`YTLDBG` → os_log, `ytlPipEvent` → PiP file, `YTL_NOTE` → diag file), each of which had its own gate and its own sink — so picking one used to decide which *harness* could see your output. That is backwards. The question "how important is this line?" should pick the level; the transport is the logger's problem.
+
+```objc
+YTLLogE(YTLCatQueue, @"no player for videoID %@", vid);       // error
+YTLLogW(YTLCatAds,   @"ad heuristic matched on string only"); // drift
+YTLLogI(YTLCatQueue, @"queued %@ at %lu", vid, (unsigned long)idx);
+YTLLogD(YTLCatMenu,  @"insert index %ld (fallback=%d)", idx, fb);
+YTLLogT(YTLCatPost,  @"scan %lu bytes", (unsigned long)len);
+```
+
+### Pick the level by what the line *means*
+
+| | | |
+|---|---|---|
+| **Error** | we are broken | a selector vanished, a cast failed, a required object was nil. A feature *cannot* work. Someone must fix code. |
+| **Warn** | drift | it still works, but YouTube's data or shape isn't what we expect — a heuristic that stopped matching, a fallback that had to be taken. **This is the level that catches a server-side change before a user does.** |
+| **Info** | a user-visible action happened | queued a video, suppressed a row, saved an image. One line per user action, not per frame. |
+| **Debug** | the branch taken and the values behind it | the "why did it do that" level. |
+| **Trace** | hot paths | per-element, per-frame, per-cell. Assume thousands per minute. |
+
+Choose by meaning, not by how interesting the line felt while you were debugging. The common mistake is logging a hot path at Info because it was the line you cared about that day; it then drowns every real event in a release capture.
+
+### Categories
+
+`YTLCatCore/Ads/Queue/PiP/Post/Menu/Share/Shorts/Player/Settings/Sideload`. They exist so a sweep can say "only ads" without rebuilding. A Trace-level sweep over the whole tweak is thousands of lines a minute — narrowing to one category is what makes Trace usable. Adding one means editing the `YTLLogCat` enum *and* `kYTLLogCatNames` in `YTLLog.m`; they are positional and a mismatch mislabels every line.
+
+### What release does
+
+Release compiles in **Error and Warn only**, and both are **silent until the `logLevel` setting is raised** (Settings → About → Log level, or the `logLevel` key in the `com.dvntm.ytlite` suite). Info/Debug/Trace are compiled out entirely — the macro expands to `((void)0)`, so the format string and its arguments never reach the compiler and the literals can't survive in the binary. `-DYTL_POST_DEBUG` or `FLAG_DEBUG=1` raises the floor to Trace and the default level to Trace together.
+
+That runtime gate in release is not decoration. **The PiP freeze was a release-only intermittent that no debug build ever reproduced** — `ytlPipEvent`'s runtime gate is the only reason it was ever captured. Keep that property: never make a level's *presence* in release depend on a compile flag that a shipped build can't have.
+
+Output goes to **both** os_log and `Documents/YTLite.log`, so live-streaming (`log stream --predicate 'eventMessage CONTAINS "[YTL]"'`) and harness-pull stop being different decisions:
+
+```
+12-17 10:42:03.118 WRN ads      YTLite.x:772   ADHEUR structOnly=14 stringOnly=0 both=31
+```
+
+### Two traps, both already paid for
+
+- **The floor is `#define`d in plain integers (`YTL_LVL_*`), never the `YTLLogLevel` enum.** The preprocessor cannot see enum values: an unknown identifier in an `#if` evaluates to `0`, so `#if YTL_LOG_FLOOR >= YTLLogLevelInfo` silently becomes `0 >= 0` — always true — and **every level compiles into release while the source looks perfectly correct**. This shipped in the first draft and was caught only because the release dylib still contained an Info-level format string.
+- **The registered default and the code fallback must be the same macro** (`YTL_LOG_DEFAULT_LEVEL`). `registerDefaults` registers it and `ytlLogRefreshSettings()` falls back to it when the key is absent. An earlier draft hardcoded `0` in one and Trace in the other, so a `-DYTL_POST_DEBUG` build compiled every level in and then sat **completely silent** — and no compile-time check could see it, because all the strings were present in the binary.
+
+Both are the same lesson: *the presence of a string in the binary does not mean the line can be emitted.* Check the level you expect actually appears in a run, the way §8 says — not that it compiled.

@@ -1,4 +1,5 @@
 #import "YTLUserDefaults.h"
+#import "YTLLog.h"
 
 @implementation YTLUserDefaults
 
@@ -34,6 +35,14 @@ static NSString *const kDefaultsSuiteName = @"com.dvntm.ytlite";
         @"enableQueue": @YES,
         @"queuePaddles": @YES,
         @"replaceNativeQueue": @YES,
+        // 0=off 1=error 2=warn 3=info 4=debug 5=trace. The macro -- not a literal -- because
+        // ytlLogRefreshSettings() falls back to the same one when the key is missing, and the two
+        // disagreeing is how a debug build ends up compiling every log level in and then saying
+        // nothing. See YTL_LOG_DEFAULT_LEVEL in Utils/YTLLog.h.
+        @"logLevel": @(YTL_LOG_DEFAULT_LEVEL),
+        // Bitmask over YTLLogCat: all categories on. Narrowed from the settings screen when a
+        // sweep wants only one area's lines.
+        @"logCats": @0xFFFFFFFF,
         @"pipDiagLog": @NO,
         @"pipReentryFix": @YES,
         @"noFeedRotation": @NO

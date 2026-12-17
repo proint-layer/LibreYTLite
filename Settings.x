@@ -591,6 +591,86 @@ static NSString *GetCacheSize() {
                     return YES;
                 }],
 
+                // ---- Diagnostics (Utils/YTLLog.{h,m}, contract in AGENTS.md section 9) ----
+                // The level is a RUNTIME gate on top of the compile-time floor, which is the whole
+                // point: a release build has Error and Warn compiled in but switched off, so a bug
+                // that only shows up in a shipped build can be instrumented by raising this, with no
+                // rebuild and no reinstall. That capability is not hypothetical -- the PiP freeze was
+                // release-only and never once reproduced under a debug build.
+                //
+                // Only levels this build can actually emit are offered. Listing Debug in a release
+                // build would be a row wired to nothing: the macro expanded to ((void)0) at compile
+                // time and no setting can bring it back.
+                [%c(YTSettingsSectionItem) itemWithTitle:LOC(@"LogLevel")
+                    titleDescription:LOC(@"LogLevelDesc")
+                    accessibilityIdentifier:@"YTLiteSectionItem"
+                    detailTextBlock:^NSString *() {
+                        return ytlLogLevelName((YTLLogLevel)ytlInt(@"logLevel"));
+                    }
+                    selectBlock:^BOOL (YTSettingsCell *cell, NSUInteger arg1) {
+                        NSMutableArray <YTSettingsSectionItem *> *rows = [NSMutableArray array];
+                        for (YTLLogLevel lvl = YTLLogLevelOff; lvl <= ytlLogCompiledCeiling(); lvl++) {
+                            [rows addObject:[%c(YTSettingsSectionItem) checkmarkItemWithTitle:ytlLogLevelName(lvl) titleDescription:nil selectBlock:^BOOL (YTSettingsCell *c, NSUInteger i) {
+                                ytlSetInt(lvl, @"logLevel");
+                                ytlLogRefreshSettings();     // takes effect now, not next launch
+                                return YES;
+                            }]];
+                        }
+                        YTSettingsPickerViewController *picker = [[%c(YTSettingsPickerViewController) alloc] initWithNavTitle:LOC(@"LogLevel") pickerSectionTitle:nil rows:rows selectedItemIndex:ytlInt(@"logLevel") parentResponder:[self parentResponder]];
+                        [settingsViewController pushViewController:picker];
+                        return YES;
+                    }],
+
+                // Category mask. A Trace-level sweep over the whole tweak is thousands of lines a
+                // minute; narrowing to one area is what makes Trace usable at all.
+                [%c(YTSettingsSectionItem) itemWithTitle:LOC(@"LogCategories")
+                    titleDescription:LOC(@"LogCategoriesDesc")
+                    accessibilityIdentifier:@"YTLiteSectionItem"
+                    detailTextBlock:^NSString *() {
+                        NSUInteger mask = (NSUInteger)ytlInt(@"logCats");
+                        NSUInteger on = 0;
+                        for (YTLLogCat c = 0; c < YTLCatCount; c++) if (mask & (1u << c)) on++;
+                        return on == YTLCatCount ? LOC(@"All") : [NSString stringWithFormat:@"%lu/%lu", (unsigned long)on, (unsigned long)YTLCatCount];
+                    }
+                    selectBlock:^BOOL (YTSettingsCell *cell, NSUInteger arg1) {
+                        NSMutableArray <YTSettingsSectionItem *> *rows = [NSMutableArray array];
+                        for (YTLLogCat c = 0; c < YTLCatCount; c++) {
+                            [rows addObject:[%c(YTSettingsSectionItem) switchItemWithTitle:ytlLogCategoryName(c)
+                                titleDescription:nil
+                                accessibilityIdentifier:@"YTLiteSectionItem"
+                                switchOn:(((NSUInteger)ytlInt(@"logCats") & (1u << c)) != 0)
+                                switchBlock:^BOOL (YTSettingsCell *c2, BOOL enabled) {
+                                    NSUInteger mask = (NSUInteger)ytlInt(@"logCats");
+                                    mask = enabled ? (mask | (1u << c)) : (mask & ~(1u << c));
+                                    ytlSetInt((NSInteger)mask, @"logCats");
+                                    ytlLogRefreshSettings();
+                                    return YES;
+                                }
+                                settingItemId:0]];
+                        }
+                        YTSettingsPickerViewController *picker = [[%c(YTSettingsPickerViewController) alloc] initWithNavTitle:LOC(@"LogCategories") pickerSectionTitle:nil rows:rows selectedItemIndex:NSNotFound parentResponder:[self parentResponder]];
+                        [settingsViewController pushViewController:picker];
+                        return YES;
+                    }],
+
+                [%c(YTSettingsSectionItem) itemWithTitle:LOC(@"ExportLog") titleDescription:nil accessibilityIdentifier:@"YTLiteSectionItem" detailTextBlock:nil selectBlock:^BOOL (YTSettingsCell *cell, NSUInteger arg1) {
+                    NSString *path = ytlLogFilePath();
+                    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+                        [[%c(YTToastResponderEvent) eventWithMessage:LOC(@"LogEmpty") firstResponder:[self parentResponder]] send];
+                        return NO;
+                    }
+                    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+                    share.popoverPresentationController.sourceView = cell;      // iPad anchor
+                    share.popoverPresentationController.sourceRect = cell.bounds;
+                    [[%c(YTUIUtils) topViewControllerForPresenting] presentViewController:share animated:YES completion:nil];
+                    return NO;
+                }],
+                [%c(YTSettingsSectionItem) itemWithTitle:LOC(@"ClearLog") titleDescription:nil accessibilityIdentifier:@"YTLiteSectionItem" detailTextBlock:nil selectBlock:^BOOL (YTSettingsCell *cell, NSUInteger arg1) {
+                    ytlLogReset();
+                    [[%c(YTToastResponderEvent) eventWithMessage:LOC(@"Done") firstResponder:[self parentResponder]] send];
+                    return YES;
+                }],
+
                 [%c(YTSettingsSectionItem) itemWithTitle:LOC(@"ResetSettings") titleDescription:nil accessibilityIdentifier:@"YTLiteSectionItem" detailTextBlock:nil selectBlock:^BOOL (YTSettingsCell *cell, NSUInteger arg1) {
                     YTAlertView *alertView = [%c(YTAlertView) confirmationDialogWithAction:^{
                         [YTLUserDefaults resetUserDefaults];
