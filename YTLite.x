@@ -1927,19 +1927,31 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 - (void)setNavigationEndpoint:(id)endpoint;
 @end
 
+// The panel controller, latched when YouTube hands one to the watch controller. The first
+// attempt walked gYTLPlayer._UIDelegate to find it and the on-device log said, flatly,
+// "player has no _UIDelegate" -- because queuing happens from a FEED long-press, where there is
+// no watch page and so no watch controller to walk. Latching is both cheaper and honest about
+// lifetime: when this is nil there genuinely is no queue to append to yet.
+static __weak id gYTLPanelController;
+
+// Videos queued while no panel existed. Flushed when one appears -- queuing from the feed with
+// nothing playing is the NORMAL case, not an error, and dropping those would make the whole
+// experiment look broken for the most common path.
+static NSMutableArray<NSString *> *gYTLNativeQueuePending;
+
 // Walk to the live YTQueueItemsController, naming the first link that breaks. Typed through a
 // protocol rather than -performSelector: so ARC does not warn about unknown return ownership.
 static id<YTLNativeQueueChain> ytlNativeQueueItems(NSString **why, id *panelOut) {
-    YTPlayerViewController *pvc = gYTLPlayer;
-    if (!pvc) { *why = @"no live player tracked"; return nil; }
-    id wc = ytlSafeValueForKey(pvc, @"_UIDelegate", @"nativeQueue", YTL_SITE);
-    if (!wc) { *why = @"player has no _UIDelegate (YTWatchController)"; return nil; }
-    if (![wc respondsToSelector:@selector(playlistPanelController)]) {
-        *why = [NSString stringWithFormat:@"%@ has no -playlistPanelController", NSStringFromClass([wc class])];
-        return nil;
+    id panel = gYTLPanelController;
+    if (!panel) {
+        // Fall back to the old route: a panel can exist before our hook ever saw it set (we
+        // attach mid-session, YouTube does not re-set it for us).
+        YTPlayerViewController *pvc = gYTLPlayer;
+        id wc = pvc ? ytlSafeValueForKey(pvc, @"_UIDelegate", @"nativeQueue", YTL_SITE) : nil;
+        if (wc && [wc respondsToSelector:@selector(playlistPanelController)])
+            panel = [(id<YTLNativeQueueChain>)wc playlistPanelController];
     }
-    id panel = [(id<YTLNativeQueueChain>)wc playlistPanelController];
-    if (!panel) { *why = @"playlistPanelController is nil"; return nil; }
+    if (!panel) { *why = @"no playlist panel yet (nothing is playing)"; return nil; }
     if (panelOut) *panelOut = panel;
     if (![panel respondsToSelector:@selector(queueController)]) {
         *why = [NSString stringWithFormat:@"%@ has no -queueController", NSStringFromClass([panel class])];
@@ -1980,7 +1992,17 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
         NSString *why = nil; id panel = nil;
         id<YTLNativeQueueChain> items = ytlNativeQueueItems(&why, &panel);
         if (!items) {
-            YTLLogW(YTLCatQueue, @"native-queue: chain broken at -- %@", why);
+            // No panel yet is the ordinary case (queued from the feed, nothing playing), so it
+            // is Debug and the id is held for the flush. Any OTHER break is a real failure.
+            if (!gYTLPanelController && [why hasPrefix:@"no playlist panel"]) {
+                if (!gYTLNativeQueuePending) gYTLNativeQueuePending = [NSMutableArray array];
+                if (![gYTLNativeQueuePending containsObject:videoID])
+                    [gYTLNativeQueuePending addObject:videoID];
+                YTLLogD(YTLCatQueue, @"native-queue: holding %@ until a panel exists (%lu pending)",
+                        videoID, (unsigned long)gYTLNativeQueuePending.count);
+            } else {
+                YTLLogW(YTLCatQueue, @"native-queue: chain broken at -- %@", why);
+            }
             return NO;
         }
         NSUInteger before = [items respondsToSelector:@selector(count)] ? [items count] : 0;
@@ -2078,6 +2100,24 @@ static BOOL ytlQueuePaddlesActive(void) {
     return pvc && [pvc respondsToSelector:@selector(playlistControlsHidden)]
         && [(id<YTLPlayerNav>)pvc playlistControlsHidden];
 }
+// Latch the panel the moment YouTube hands one to the watch controller, and flush anything we
+// queued while there wasn't one. This selector was confirmed on the 21.36.6 binary
+// (`ipsw class-dump --class '^YTWatchController$'`) before it was hooked -- AGENTS.md section 8.
+%hook YTWatchController
+- (void)setPlaylistPanelController:(id)controller {
+    %orig;
+    gYTLPanelController = controller;
+    YTLLogD(YTLCatQueue, @"native-queue: panel latched (%@)", NSStringFromClass([controller class]));
+    if (!controller || gYTLNativeQueuePending.count == 0) return;
+    // Copy and clear FIRST: ytlNativeQueueAppend re-enters this list on failure, and appending
+    // to an array you are iterating is the kind of bug that only shows up on a real device.
+    NSArray<NSString *> *pending = [gYTLNativeQueuePending copy];
+    [gYTLNativeQueuePending removeAllObjects];
+    YTLLogD(YTLCatQueue, @"native-queue: flushing %lu held video(s)", (unsigned long)pending.count);
+    for (NSString *vid in pending) ytlNativeQueueAppend(vid, NO);
+}
+%end
+
 %hook YTMainAppControlsOverlayView
 // Reveal + enable the native paddles (singletons hide them by default) so our queue is reachable.
 - (void)setNextButtonHidden:(BOOL)hidden      { %orig(ytlQueuePaddlesActive() ? NO  : hidden);  }
