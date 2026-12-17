@@ -1,7 +1,7 @@
 """One journey per flag cluster. This is the part that rots as YouTube moves."""
 import time
 from .actions import (HOME_BTN, SHORTS_BTN, YOU_BTN, CELL, step, tap_name, tap_pred,
-                      first_rect, tap_kebab, open_video, sleep_, reset)
+                      first_rect, safe_cell_rect, tap_kebab, open_video, sleep_, reset)
 
 def j_feed(s):
     """FEED + TAB BAR + FEED HEADER + launch cold-config. ~26 flags."""
@@ -114,7 +114,7 @@ def j_queue(s):
     step(s, "settle", sleep_(3))
     for n in range(2):
         def press():
-            r = first_rect(s, CELL)
+            r = safe_cell_rect(s)
             if not r: return False
             # Centre of the thumbnail, well away from the title row's kebab.
             x = int(r["x"] + r["width"] * 0.5)
@@ -154,7 +154,7 @@ def j_queue(s):
     step(s, "back Home", lambda: reset(s))
     step(s, "queue one more", lambda: (lambda r: (s.hold(int(r["x"] + r["width"] * 0.5),
                                                         int(r["y"] + r["height"] * 0.35), 1.0),
-                                                  "held")[1] if r else False)(first_rect(s, CELL)))
+                                                  "held")[1] if r else False)(safe_cell_rect(s)))
     step(s, "dwell for sheet", sleep_(3))
     step(s, "tap Play next", lambda: tap_pred(s, "label CONTAINS[c] 'play next'", 6))
     step(s, "dwell", sleep_(2))
@@ -162,7 +162,7 @@ def j_queue(s):
     step(s, "dwell", sleep_(2))
     step(s, "open a cell by TAPPING it", lambda: (lambda r: (s.tap(int(r["x"] + r["width"] * 0.5),
                                                                    int(r["y"] + r["height"] * 0.35)),
-                                                             "tapped")[1] if r else False)(first_rect(s, CELL)))
+                                                             "tapped")[1] if r else False)(safe_cell_rect(s)))
     step(s, "dwell", sleep_(10))
     step(s, "shot", lambda: (s.shot("queue_tapped_video"), True)[1])
     step(s, "tap player (reveal paddles)", lambda: s.tap(200, 180) is not None)
