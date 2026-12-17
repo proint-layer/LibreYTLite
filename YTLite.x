@@ -96,14 +96,59 @@ static BOOL ytlStringHasPostImageMarker(NSString *s) {
          || [s containsString:YTL_POST_IMAGE_MARKER_CURRENT]);
 }
 
+// POST-IMAGE URL DRIFT WATCH
+//
+// This heuristic has already been broken once by a server-side change, and the break was silent:
+// 21.36.x dropped `fcrop64` from post attachment URLs, every multi-image gallery quietly collapsed
+// to a single image, and nothing anywhere said so (see the git history for YTL_POST_IMAGE_MARKER_*).
+// A URL format is data, not code -- no selector check, no compile error, no crash can catch it.
+//
+// What we CAN observe is the shape of our own answers. Across a window of candidates, zero matches
+// means the gallery feature is dead right now. Which era's marker is showing up tells us whether
+// we are living on the legacy path, the current one, or something new we do not handle yet.
+//
+// Warn, not Debug, and so compiled into release: the point is that a SHIPPED build can be asked
+// what it is seeing after a YouTube update, without a rebuild and without a reinstall.
+static void ytlPostImageNote(NSString *c, BOOL matched) {
+    static NSUInteger window, matches, legacy, current, neither;
+    window++;
+    if (matched) matches++;
+    if ([c containsString:YTL_POST_IMAGE_MARKER_LEGACY]) legacy++;
+    else if ([c containsString:YTL_POST_IMAGE_MARKER_CURRENT]) current++;
+    else neither++;
+    if (window < 200) return;
+
+    // Zero matches over a whole window is not "the user saw no posts" -- we are only called with
+    // candidates that already looked like attachment URLs. It means we stopped recognising them.
+    if (matches == 0)
+        YTLLogW(YTLCatPost, @"post-image heuristic matched NOTHING in %lu candidates "
+                            @"(legacy=%lu current=%lu neither=%lu) -- galleries are dead, "
+                            @"re-derive the marker from a live URL",
+                (unsigned long)window, (unsigned long)legacy, (unsigned long)current,
+                (unsigned long)neither);
+    else if (legacy == 0 && current == 0)
+        YTLLogW(YTLCatPost, @"post-image: %lu/%lu matched but NEITHER era marker present -- "
+                            @"only the =s<size> fallback is still carrying this",
+                (unsigned long)matches, (unsigned long)window);
+    else
+        YTLLogD(YTLCatPost, @"post-image: %lu/%lu matched (legacy=%lu current=%lu other=%lu)",
+                (unsigned long)matches, (unsigned long)window, (unsigned long)legacy,
+                (unsigned long)current, (unsigned long)neither);
+    window = matches = legacy = current = neither = 0;
+}
+
 static BOOL ytlIsPostImageURLString(NSString *c) {
     if (!c.length) return NO;
-    if ([c containsString:YTL_POST_IMAGE_MARKER_LEGACY]) return YES;   // legacy form, <= 21.31.x
-    if ([c containsString:@"-c-k-c0x"]) return NO;   // circular crop == avatar/badge
-    NSRange r = [c rangeOfString:@"=s"];
-    if (r.location == NSNotFound) return NO;
-    // "1024-rw-nd-v1" -> 1024, "88-c-k-…" -> 88. Well clear of any avatar size.
-    return [[c substringFromIndex:NSMaxRange(r)] integerValue] >= 300;
+    BOOL matched;
+    if ([c containsString:YTL_POST_IMAGE_MARKER_LEGACY]) matched = YES;        // legacy, <= 21.31.x
+    else if ([c containsString:@"-c-k-c0x"]) matched = NO;    // circular crop == avatar/badge
+    else {
+        NSRange r = [c rangeOfString:@"=s"];
+        // "1024-rw-nd-v1" -> 1024, "88-c-k-…" -> 88. Well clear of any avatar size.
+        matched = r.location != NSNotFound && [[c substringFromIndex:NSMaxRange(r)] integerValue] >= 300;
+    }
+    ytlPostImageNote(c, matched);
+    return matched;
 }
 
 static NSMutableArray<NSArray<NSString *> *> *gYTLImageGroups;   // each: ordered =s0 URLs
@@ -1487,12 +1532,25 @@ static void ytlPlayVideoID(NSString *videoID, id responder) {
 // its ID -- i.ytimg.com/vi/<VIDEOID>/hq720.jpg. So we don't parse protobufs or walk
 // the cell tree, we just yank the path segment between /vi/ (or /vi_webp/) and the
 // next slash. IDs are always 11 chars of [A-Za-z0-9_-]; anything else isn't one.
+//
+// DRIFT: this is the single point of failure for the whole queue feature -- no ID, no enqueue, no
+// "play next", nothing. And it rests entirely on a URL format we do not control. If YouTube moves
+// feed thumbnails off i.ytimg.com/vi/<ID>/ (a webp/AVIF path change, a signed-URL scheme, a CDN
+// swap), every long-press stops producing an ID and the queue silently does nothing on every tap.
+//
+// The two ways it can fail are worth telling apart, because they need different fixes: no marker
+// at all means the path shape changed; a marker whose segment is not an 11-char ID means the
+// segment moved or got decorated. Warn is deliberate -- a shipped build can be asked.
 static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
+    static NSUInteger window, hits, noMarker, badShape;
     NSString *s = url.absoluteString;
     if (!s.length) return nil;
+    NSString *found = nil;
+    BOOL sawMarker = NO;
     for (NSString *marker in @[@"/vi/", @"/vi_webp/"]) {
         NSRange m = [s rangeOfString:marker];
         if (m.location == NSNotFound) continue;
+        sawMarker = YES;
         NSUInteger start = m.location + m.length;
         NSRange slash = [s rangeOfString:@"/" options:0 range:NSMakeRange(start, s.length - start)];
         if (slash.location == NSNotFound) continue;
@@ -1500,10 +1558,27 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
         // YouTube video IDs are 11 chars of [A-Za-z0-9_-].
         if (vid.length == 11 &&
             [vid rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:
-                @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"] invertedSet]].location == NSNotFound)
-            return vid;
+                @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"] invertedSet]].location == NSNotFound) {
+            found = vid;
+            break;
+        }
     }
-    return nil;
+    window++;
+    if (found) hits++;
+    else if (!sawMarker) noMarker++;
+    else badShape++;
+    if (window >= 50) {
+        if (hits == 0)
+            YTLLogW(YTLCatQueue, @"thumbnail videoID: 0/%lu extracted (noMarker=%lu badShape=%lu) "
+                                 @"-- the queue cannot see any IDs; last URL %@",
+                    (unsigned long)window, (unsigned long)noMarker, (unsigned long)badShape, s);
+        else
+            YTLLogD(YTLCatQueue, @"thumbnail videoID: %lu/%lu extracted (noMarker=%lu badShape=%lu)",
+                    (unsigned long)hits, (unsigned long)window,
+                    (unsigned long)noMarker, (unsigned long)badShape);
+        window = hits = noMarker = badShape = 0;
+    }
+    return found;
 }
 
 // A YT-style compact-video row for the queue: 16:9 rounded thumbnail on the left, 2-line
