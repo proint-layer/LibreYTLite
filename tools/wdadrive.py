@@ -28,13 +28,18 @@ row, removeSubscriptions deletes the tab. Those make the very surfaces we need u
 So we run several profiles and take the UNION. `off=` beats the `all=on` baseline in the control
 file, which is exactly the lever that makes this work.
 """
-import json, subprocess, sys, time, urllib.request, urllib.error, os, re
+import json, subprocess, sys, time, urllib.request, urllib.error, os, re, plistlib
 
 WDA     = os.environ.get("WDA", "http://127.0.0.1:8100")
 DEVICE  = os.environ.get("DEVICE", "00008160-0012081E1EA0000A")
 BUNDLE  = os.environ.get("BUNDLE", "com.google.ios.youtube.9MLP9HR9UP.5JGF8REP89")
 OUT     = os.environ.get("OUT", "/tmp/wdasweep")
-LOGNAME = "YTLFlagDiag.log"
+# Release builds compile in Error+Warn only, so 2 is the useful ceiling there; a
+# FLAG_DEBUG build accepts up to 5 (trace).
+LOGLEVEL= int(os.environ.get("LOGLEVEL", "2"))
+LOGNAME = "YTLFlagDiag.log"      # FLAG_DEBUG only: FLAGREAD / FLAGRISK
+YTLLOG  = "YTLite.log"           # YTLLog sink: present in EVERY build, gated by logLevel
+PREFS   = "Library/Preferences/com.dvntm.ytlite.plist"
 SWEEPF  = "YTLSweep.txt"
 
 os.makedirs(OUT, exist_ok=True)
@@ -87,12 +92,25 @@ class S:
         return rq("POST", self.p("/wda/apps/launch"), {"bundleId": BUNDLE}, timeout=90)
     def background(self, secs):
         return rq("POST", self.p("/wda/deactivateApp"), {"duration": secs}, timeout=secs + 60)
+    def active_bundle(self):
+        return ((rq("GET", "/wda/activeAppInfo", timeout=20).get("value")) or {}).get("bundleId", "")
     def shot(self, name):
+        # NEVER screenshot blind. /screenshot captures the whole DEVICE, not the app under test,
+        # so any journey that wanders out of YouTube -- a tap landing on a notification banner is
+        # all it takes -- writes a picture of whatever the user happens to have open to disk.
+        # That happened: a settings journey left the app and captured a private conversation.
+        # A screenshot is worthless if it isn't of the app anyway, so refusing costs us nothing.
+        cur = self.active_bundle()
+        if cur != BUNDLE:
+            print("      !! NOT screenshotting '%s': foreground is %s, not the app under test"
+                  % (name, cur or "<unknown>"))
+            return False
         r = rq("GET", "/screenshot", timeout=60)
         v = r.get("value")
         if isinstance(v, str):
             import base64
             open(os.path.join(OUT, name + ".png"), "wb").write(base64.b64decode(v))
+        return True
 
 # ------------------------------------------------------------ device file I/O
 def dev_put(local, rel):
@@ -124,12 +142,43 @@ def clear_log():
     open(f, "w").write("")
     ok = dev_put(f, "Documents/" + LOGNAME)
     dev_put(f, "Documents/" + PIPLOG)   # same for the PiP log, so each profile stands alone
+    dev_put(f, "Documents/" + YTLLOG)
     return ok
 
 def pull_piplog(tag):
     dst = os.path.join(OUT, "pip_%s.log" % tag)
     if os.path.exists(dst): os.remove(dst)
     if not dev_get("Documents/" + PIPLOG, dst) or not os.path.exists(dst):
+        return ""
+    return open(dst, errors="replace").read()
+
+def set_log_level(level=2, cats=0xFFFFFFFF):
+    """Raise YTLLog's RUNTIME gate by editing the defaults plist in the app container.
+
+    This is what lets a sweep instrument a build it did not compile: a release build carries
+    Error and Warn and emits nothing until logLevel is raised, so the harness raises it instead
+    of asking for a reinstall. Read-modify-write -- the file holds every other setting the user
+    has ever toggled and clobbering it would silently reset their app. Binary plist because that
+    is what CFPreferences writes; it reads either, but matching avoids surprises.
+
+    Must happen while the app is DEAD (kill_app first) or NSUserDefaults will overwrite it from
+    its in-memory copy on the next write.
+    """
+    local = os.path.join(OUT, "prefs.plist")
+    pl = {}
+    if dev_get(PREFS, local):
+        try:    pl = plistlib.load(open(local, "rb"))
+        except Exception: pl = {}
+    pl["logLevel"] = level
+    pl["logCats"]  = cats
+    with open(local, "wb") as fh:
+        plistlib.dump(pl, fh, fmt=plistlib.FMT_BINARY)
+    return dev_put(local, PREFS)
+
+def pull_ytllog(tag):
+    dst = os.path.join(OUT, "ytl_%s.log" % tag)
+    if os.path.exists(dst): os.remove(dst)
+    if not dev_get("Documents/" + YTLLOG, dst) or not os.path.exists(dst):
         return ""
     return open(dst, errors="replace").read()
 
@@ -186,7 +235,15 @@ def dump_tree(s, tag):
 HOME_BTN   = "id.ui.pivotbar.FEwhat_to_watch.button"
 SHORTS_BTN = "id.ui.pivotbar.FEshorts.button"
 YOU_BTN    = "id.ui.pivotbar.FElibrary.button"
-KEBAB      = "eml.overflow_button"
+CELL       = "eml.vwc"            # feed video cell ("video with context")
+# KEBAB was `eml.overflow_button`. That identifier is GONE as of YouTube 21.36.6: the kebab is no
+# longer an element at all, it is an accessibility CUSTOM ACTION ("Action menu") on the cell --
+# `customActions: "Action menu"` in the tree, with no node of its own, so no selector can find it
+# and WDA has no endpoint to invoke a custom action. Verified against a live tree, not guessed.
+#
+# So we tap where it is drawn instead, derived from the cell's own rect rather than hardcoded:
+# the kebab sits at the right edge of the title row, which is the bottom strip of the cell.
+KEBAB      = "eml.overflow_button"   # kept for reference; see tap_kebab()
 TEST_VIDEO = os.environ.get("VIDEO", "dQw4w9WgXcQ")
 
 def step(s, label, fn):
@@ -216,6 +273,36 @@ def tap_pred(s, pred, timeout=8):
         time.sleep(0.6)
     return False
 
+def first_rect(s, name):
+    """Rect of the first element with this accessibility id, read off the live tree."""
+    src = s.source()
+    found = []
+    def w(n):
+        if not isinstance(n, dict): return
+        if (n.get("name") or "") == name:
+            r = n.get("rect") or {}
+            if r.get("width", 0) > 40 and r.get("height", 0) > 40:
+                found.append(r)
+        for c in (n.get("children") or []): w(c)
+    w(src)
+    return found[0] if found else None
+
+def tap_kebab(s, timeout=10):
+    """Open a feed cell's ... menu without an identifier for it (see KEBAB above)."""
+    end = time.time() + timeout
+    while time.time() < end:
+        r = first_rect(s, CELL)
+        if r:
+            # Right edge, inside the title strip under the thumbnail. A 16:9 thumbnail is
+            # ~56% of a standard cell's height, so 80% down lands in the title row; 22pt in
+            # from the right edge is the kebab's centre at every width we have seen.
+            x = int(r["x"] + r["width"] - 22)
+            y = int(r["y"] + r["height"] * 0.80)
+            s.tap(x, y)
+            return "tap(%d,%d)" % (x, y)
+        time.sleep(0.6)
+    return False
+
 def open_video(vid=None):
     """Deterministic watch-page entry via the tweak's own libreyt:// scheme."""
     url = "libreyt://watch?v=%s" % (vid or TEST_VIDEO)
@@ -239,9 +326,18 @@ def reset(s):
     s.app_terminate(); time.sleep(1.5)
     s.app_launch();    time.sleep(6)
     for _ in range(3):
+        # A foreground check first: if a banner tap (or anything else) pushed us into another
+        # app, every selector below would miss and the journey would report success while
+        # driving someone else's UI. Relaunch rather than guess.
+        if s.active_bundle() != BUNDLE:
+            s.app_launch(); time.sleep(5)
         if tap_name(s, HOME_BTN, 4):
             time.sleep(2.5)
-            return True
+            # Tapping Home is not the same as BEING home: after a watch page the tap can be
+            # swallowed by the player. Confirm the feed is actually on screen -- the menu
+            # journey tapped a "kebab" on a leftover watch page for exactly this reason.
+            if first_rect(s, CELL):
+                return True
         time.sleep(2)
     return False
 
@@ -313,7 +409,7 @@ def j_menu(s):
     step(s, "reset to Home", lambda: reset(s))
     step(s, "go Home", lambda: tap_name(s, HOME_BTN, 8))
     step(s, "settle", sleep_(4))
-    step(s, "tap kebab", lambda: tap_name(s, KEBAB, 8))
+    step(s, "tap kebab", lambda: tap_kebab(s, 10))
     step(s, "dwell for sheet", sleep_(4))
     step(s, "shot", lambda: (s.shot("menu"), True)[1])
     step(s, "dismiss", lambda: s.swipe(200, 700, 200, 860, 0.3) is not None)
@@ -427,11 +523,12 @@ def main():
         prof, _, js = only.partition(":")
         plan = [(prof, js.split(",") if js else [j for _, jl in PLAN for j in jl])]
 
-    union, per_profile, all_risks, all_pips = set(), {}, [], []
+    union, per_profile, all_risks, all_pips, all_warns = set(), {}, [], [], []
     for prof, journeys in plan:
         print("\n=== PROFILE %s === (%s)" % (prof, ", ".join(journeys)), flush=True)
         kill_app(); time.sleep(2)
         if not set_profile(PROFILES[prof]): print("  !! control file write FAILED")
+        if not set_log_level(LOGLEVEL):     print("  !! log level write FAILED")
         if not clear_log():                 print("  !! log clear FAILED")
         time.sleep(1)
         if not s.start():
@@ -452,19 +549,32 @@ def main():
         risks = [l for l in txt.splitlines() if "FLAGRISK" in l]
         ptxt  = pull_piplog(prof)
         pips  = [l for l in ptxt.splitlines() if l.strip()]
-        all_risks += risks; all_pips += pips
-        print("  == %-6s flags=%-4d FLAGRISK=%-3d PIP-events=%d" % (prof, len(got), len(risks), len(pips)))
+        ytl   = pull_ytllog(prof)
+        open(os.path.join(OUT, "ytllog_%s.log" % prof), "w").write(ytl)
+        warns = [l for l in ytl.splitlines() if " WRN " in l or " ERR " in l]
+        all_risks += risks; all_pips += pips; all_warns += warns
+        print("  == %-6s flags=%-4d FLAGRISK=%-3d PIP=%-3d YTLLog lines=%-5d WRN/ERR=%d"
+              % (prof, len(got), len(risks), len(pips), len(ytl.splitlines()), len(warns)))
 
     print("\n================ COVERAGE ================")
     for p, g in per_profile.items():
         print("  %-8s %d" % (p, len(g)))
-    if allflags:
+    if not union:
+        # Zero FLAGREAD keys does NOT mean the sweep reached nothing -- it means this build has no
+        # FLAGREAD at all. Only a FLAG_DEBUG build emits it, and reporting "0 / 97 (0%)" for a
+        # release build looks exactly like a catastrophic regression. Say which it is.
+        print("  (no FLAGREAD lines: this is not a FLAG_DEBUG build, so there is no coverage")
+        print("   metric. The journeys still ran -- judge them by WRN/ERR and crashes below.")
+        print("   Install a `MODE=flag tools/flagdbg-ipa.sh` build to measure coverage.)")
+    if allflags and union:
         print("  UNION    %d / %d  (%.0f%%)" % (len(union & allflags), len(allflags),
                                                 100.0 * len(union & allflags) / len(allflags)))
         print("\n  STILL UNCOVERED (%d):\n    %s" % (len(allflags - union),
               " ".join(sorted(allflags - union))))
     else:
         print("  UNION    %d" % len(union))
+    print("\n  YTLLog WRN/ERR lines: %d   <-- drift + failed-feature signals" % len(all_warns))
+    for l in all_warns[:40]: print("    " + l.strip())
     print("\n  FLAGRISK lines: %d" % len(all_risks))
     for l in all_risks[:25]: print("    " + l.strip())
     print("\n  PIP events: %d" % len(all_pips))
