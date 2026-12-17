@@ -20,6 +20,7 @@
  */
 
 #import "YTLite.h"
+#import <CommonCrypto/CommonDigest.h>
 
 #if defined(YTL_POST_DEBUG)
 #import <os/log.h>
@@ -3305,6 +3306,78 @@ static NSURL *ytlImageURLForView(UIView *rootView, CGPoint point) {
 // behind the server hot-config experiment iosPostImageGalleryStart and does nothing when
 // off. The current closed-source YTLite 5.2.1 ships its own viewer for the same reason.
 // Horizontal paging browses multiple images in a post; each page zooms independently.
+// A STABLE, UNIQUE filename for a shared post image.
+//
+// The bug this fixes: shareTapped handed UIActivityViewController a bare UIImage. An image has no
+// filename, so "Save to Files" invents a generic one -- the SAME generic one every time -- and
+// iOS then greets every single save with the "Keep Both / Replace" dialog. Handing it a file URL
+// instead makes Files use that file's basename, and the dialog only appears for a genuine repeat.
+//
+// The name comes from the image's own identifier, not a random UUID, so saving the same image
+// twice is correctly recognised as a duplicate rather than quietly producing a second copy.
+// Google CDN URLs carry that identifier in the last path component, followed by the size/crop
+// directive after the first "=" (see ytSizedURLString) -- strip the directive and what is left
+// uniquely names the image. Non-Google URLs (i.ytimg.com) have no such token, hence the hash.
+static NSString *ytlImageFileExtension(NSData *data) {
+    if (data.length < 12) return @"jpg";
+    const unsigned char *b = data.bytes;
+    if (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return @"jpg";
+    if (b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') return @"png";
+    if (!memcmp(b, "GIF8", 4)) return @"gif";
+    if (!memcmp(b, "RIFF", 4) && !memcmp(b + 8, "WEBP", 4)) return @"webp";
+    if (!memcmp(b + 4, "ftyp", 4)) return @"heic";
+    return @"jpg";
+}
+
+static NSString *ytlImageDataSHA256(NSData *data, NSUInteger hexChars) {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString string];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) [hex appendFormat:@"%02x", digest[i]];
+    return hexChars && hexChars < hex.length ? [hex substringToIndex:hexChars] : hex;
+}
+
+static NSString *ytlImageFileName(NSURL *url, NSData *data) {
+    NSString *ident = nil;
+    // Walk path components from the end: the identifier is usually the last one, but some URLs
+    // end in a bare directive, in which case the real token sits one component earlier.
+    for (NSString *comp in url.pathComponents.reverseObjectEnumerator) {
+        NSString *c = comp;
+        NSRange eq = [c rangeOfString:@"="];
+        if (eq.location != NSNotFound) c = [c substringToIndex:eq.location];
+        NSCharacterSet *drop = [[NSCharacterSet characterSetWithCharactersInString:
+            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"] invertedSet];
+        c = [[c componentsSeparatedByCharactersInSet:drop] componentsJoinedByString:@""];
+        if (c.length >= 8) { ident = c; break; }
+    }
+    // No usable token (or no URL at all): the bytes themselves are the identity. Same image ->
+    // same name, which is exactly the property we want.
+    if (!ident) ident = data.length ? ytlImageDataSHA256(data, 32) : [NSUUID UUID].UUIDString;
+    // Google ids run long. Truncating alone could collide, so a short hash of the FULL token
+    // rides along to keep distinct images distinct.
+    if (ident.length > 64) {
+        NSData *identData = [ident dataUsingEncoding:NSUTF8StringEncoding];
+        ident = [NSString stringWithFormat:@"%@_%@", [ident substringToIndex:48],
+                 ytlImageDataSHA256(identData, 12)];
+    }
+    return [NSString stringWithFormat:@"%@.%@", ident, ytlImageFileExtension(data)];
+}
+
+// Stage the ORIGINAL bytes under that name and hand back a file URL to share. Original bytes, not
+// a re-encoded UIImage -- same reasoning as the Photos path in saveTapped (re-encoding is lossy
+// and, there, outright fails). Returns nil if anything goes wrong so the caller can fall back.
+static NSURL *ytlStageImageForSharing(NSURL *sourceURL, NSData *data) {
+    if (!data.length) return nil;
+    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"YTLiteShare"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:dir] &&
+        ![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL]) return nil;
+    NSString *path = [dir stringByAppendingPathComponent:ytlImageFileName(sourceURL, data)];
+    // Overwrite rather than skip: a half-written file from a previous run would be shared as-is.
+    if (![data writeToFile:path options:NSDataWritingAtomic error:NULL]) return nil;
+    return [NSURL fileURLWithPath:path];
+}
+
 @interface YTLImageViewer : UIViewController <UIScrollViewDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) NSArray<NSURL *> *urls;
 @property (nonatomic, assign) NSInteger startIndex;
@@ -3555,9 +3628,20 @@ static NSURL *ytlImageURLForView(UIView *rootView, CGPoint point) {
 }
 
 - (void)shareTapped {
-    UIImage *image = [self currentPage].imageView.image;
-    if (!image) return;
-    UIActivityViewController *av = [[UIActivityViewController alloc] initWithActivityItems:@[image] applicationActivities:nil];
+    YTLZoomView *page = [self currentPage];
+    UIImage *image = page.imageView.image;
+    NSData *data = page.imageData;
+    NSInteger idx = [self currentIndex];
+    NSURL *sourceURL = (idx >= 0 && idx < (NSInteger)self.urls.count) ? self.urls[idx] : nil;
+
+    // Share a FILE, not a UIImage: a file carries a name, and the name is what stops "Save to
+    // Files" prompting Keep/Replace on every single save. Falls back to the image when we have
+    // no bytes (the preview resolved but the full-res fetch has not landed yet).
+    id item = ytlStageImageForSharing(sourceURL, data) ?: image;
+    if (!item) return;
+    YTLDBG(@"viewer share: item=%@ name=%@", [item class],
+           [item isKindOfClass:[NSURL class]] ? [(NSURL *)item lastPathComponent] : @"(UIImage, unnamed)");
+    UIActivityViewController *av = [[UIActivityViewController alloc] initWithActivityItems:@[item] applicationActivities:nil];
     av.popoverPresentationController.sourceView = self.shareButton;
     av.popoverPresentationController.sourceRect = self.shareButton.bounds;
     [self presentViewController:av animated:YES completion:nil];
