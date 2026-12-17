@@ -859,15 +859,32 @@ static void ytlStartPiPNow(void) {
 // It is Warn/Debug through YTLLog now, so it ships -- the counters only start moving when
 // someone raises the log level (see isAdElementRenderer for what that costs).
 static void ytlAdHeuristicNote(BOOL structHit, NSInteger stringIdx, NSArray *adStrings) {
-    static NSUInteger total, nStruct, nString, nBoth;
+    static NSUInteger examined, total, nStruct, nString, nBoth;
     static uint32_t fired;                       // bit i = adStrings[i] has matched at least once
-    if (!structHit && stringIdx < 0) return;     // not an ad: nothing to say
-    total++;
-    if (structHit && stringIdx < 0) nStruct++;
-    else if (!structHit && stringIdx >= 0) nString++;
-    else nBoth++;
-    if (stringIdx >= 0 && stringIdx < 32) fired |= (1u << stringIdx);
-    if (total % 100) return;
+    if (!ytlLogEnabled(YTLLogLevelWarn, YTLCatAds)) return;
+
+    // Count every element we LOOKED at, not just the ones we called an ad. The first version
+    // returned early here on a non-ad, and that blind spot cost a whole sweep: a run that
+    // recognised zero ads printed nothing at all, which reads exactly like "no ads appeared"
+    // when it could equally mean "we stopped recognising them". Silence is not evidence.
+    examined++;
+    if (structHit || stringIdx >= 0) {
+        total++;
+        if (structHit && stringIdx < 0) nStruct++;
+        else if (!structHit && stringIdx >= 0) nString++;
+        else nBoth++;
+        if (stringIdx >= 0 && stringIdx < 32) fired |= (1u << stringIdx);
+    }
+    if (examined % 500) return;
+
+    // Zero ads across 500 elements. On a non-Premium account that is not a quiet feed.
+    if (total == 0) {
+        YTLLogW(YTLCatAds, @"ad heuristic: examined %lu elements and recognised ZERO ads -- "
+                           @"BOTH detectors are silent (structural hasAdLoggingData and the "
+                           @"identifier list). Re-derive from the binary (AGENTS.md section 7) [%@]",
+                (unsigned long)examined, [adStrings componentsJoinedByString:@","]);
+        return;
+    }
     NSMutableArray *dead = [NSMutableArray array];
     for (NSUInteger i = 0; i < adStrings.count && i < 32; i++)
         if (!(fired & (1u << i))) [dead addObject:adStrings[i]];
@@ -887,10 +904,11 @@ static void ytlAdHeuristicNote(BOOL structHit, NSInteger stringIdx, NSArray *adS
                 (unsigned long)nStruct, (unsigned long)total, (unsigned long)nString,
                 (unsigned long)nBoth, [adStrings componentsJoinedByString:@","]);
     else
-        YTLLogD(YTLCatAds, @"ad heuristic: total=%lu structOnly=%lu stringOnly=%lu both=%lu "
-                           @"neverFired=[%@]",
-                (unsigned long)total, (unsigned long)nStruct, (unsigned long)nString,
-                (unsigned long)nBoth, [dead componentsJoinedByString:@","]);
+        YTLLogD(YTLCatAds, @"ad heuristic: %lu ads in %lu elements "
+                           @"(structOnly=%lu stringOnly=%lu both=%lu) neverFired=[%@]",
+                (unsigned long)total, (unsigned long)examined, (unsigned long)nStruct,
+                (unsigned long)nString, (unsigned long)nBoth,
+                [dead componentsJoinedByString:@","]);
 }
 
 // Returns YES if an element renderer is an ad (EML-based, YouTube 19+)
@@ -1860,6 +1878,151 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 
 // Pop the queue viewer as a bottom sheet. Shared by the long-press "View queue" action and
 // the player-overlay queue button.
+// ===========================================================================
+// NATIVE QUEUE SPIKE  (setting: nativeQueue, default OFF)
+// ===========================================================================
+// We reimplemented the queue because "Add to queue" is Premium-gated -- but the gate is on the
+// MENU COMMAND, not on the queue. The server hands a non-Premium account an upsell command where
+// the real queue-add command would be, so no handler ever fires. The machinery behind it is
+// ordinary playback infrastructure that every playlist and mix already uses for free:
+//
+//   YTWatchController.playlistPanelController      YTPlaylistPanelController
+//     .queueController                             YTQueueController
+//       ._queueItemsController                     YTQueueItemsController
+//           -appendQueueItem:  -insertQueueItem:atIndex:  -count
+//     -playlistPanelCollectionViewControllerWithParentResponder:   <- the real "Up next" panel
+//
+// Checked for entitlement references across YTQueueController / YTQueueItemsController /
+// YTQueueItem / YTWatchNextQueueAddController / YTDefaultQueueConfig: none. The only Premium
+// strings anywhere near this are two cold-config booleans on the panel controller
+// (_enablePremiumQueueAutoplay, _enablePremiumQueueRecs) and both are about autoplay and
+// recommendations WITHIN a queue, not whether one may exist.
+//
+// A class dump shows structure, not logic, so none of that proves an append succeeds. Hence a
+// spike rather than a rewrite: when the flag is on we append to the native queue IN ADDITION to
+// our own, and log every step. Our queue keeps working either way, so a failed experiment costs
+// nothing, and the log says exactly which link in the chain broke.
+//
+// If it does work: our YTLQueueManager, YTLQueueViewController and the prev/next paddle hijack
+// all go away, and the native panel (with its drag-reorder) comes back for free. The injected
+// menu rows stay -- that is the part that really is Premium-gated.
+@protocol YTLNativeQueueChain <NSObject>
+- (id)playlistPanelController;
+- (id)queueController;
+- (BOOL)appendQueueItem:(id)item;
+- (BOOL)insertQueueItem:(id)item atIndex:(NSUInteger)index;
+- (NSUInteger)count;
+- (BOOL)shouldShowPlaylist;
+- (void)refreshPlaylistCollectionViewController;
+@end
+
+// Minimal declarations for the two private classes we construct. Not in PoomSmart's headers, so
+// without these the selectors are unknown to the compiler and -Werror stops the build.
+@interface YTQueueItem : NSObject
++ (id)queueItemWithPlaylistPanelVideoRenderer:(id)renderer;
+@end
+
+@interface YTIPlaylistPanelVideoRenderer : NSObject
+- (void)setVideoId:(NSString *)videoId;
+- (void)setNavigationEndpoint:(id)endpoint;
+@end
+
+// Walk to the live YTQueueItemsController, naming the first link that breaks. Typed through a
+// protocol rather than -performSelector: so ARC does not warn about unknown return ownership.
+static id<YTLNativeQueueChain> ytlNativeQueueItems(NSString **why, id *panelOut) {
+    YTPlayerViewController *pvc = gYTLPlayer;
+    if (!pvc) { *why = @"no live player tracked"; return nil; }
+    id wc = ytlSafeValueForKey(pvc, @"_UIDelegate", @"nativeQueue", YTL_SITE);
+    if (!wc) { *why = @"player has no _UIDelegate (YTWatchController)"; return nil; }
+    if (![wc respondsToSelector:@selector(playlistPanelController)]) {
+        *why = [NSString stringWithFormat:@"%@ has no -playlistPanelController", NSStringFromClass([wc class])];
+        return nil;
+    }
+    id panel = [(id<YTLNativeQueueChain>)wc playlistPanelController];
+    if (!panel) { *why = @"playlistPanelController is nil"; return nil; }
+    if (panelOut) *panelOut = panel;
+    if (![panel respondsToSelector:@selector(queueController)]) {
+        *why = [NSString stringWithFormat:@"%@ has no -queueController", NSStringFromClass([panel class])];
+        return nil;
+    }
+    id qc = [(id<YTLNativeQueueChain>)panel queueController];
+    if (!qc) { *why = @"queueController is nil"; return nil; }
+    id items = ytlSafeValueForKey(qc, @"_queueItemsController", @"nativeQueue", YTL_SITE);
+    if (!items) { *why = @"queueController has no _queueItemsController ivar"; return nil; }
+    if (![items respondsToSelector:@selector(appendQueueItem:)]) {
+        *why = [NSString stringWithFormat:@"%@ has no -appendQueueItem:", NSStringFromClass([items class])];
+        return nil;
+    }
+    *why = nil;
+    return (id<YTLNativeQueueChain>)items;
+}
+
+// Build the protobuf a YTQueueItem is made of. videoId and navigationEndpoint are the two fields
+// that decide playback; title/byline only decide what the panel row reads. The readonly videoId
+// and navigationEndpoint in a class dump are the YTClientBindingData PROTOCOL's declarations --
+// the class's own are readwrite, which is what makes this constructible at all.
+static id ytlBuildPanelVideoRenderer(NSString *videoID) {
+    Class cls = %c(YTIPlaylistPanelVideoRenderer);
+    if (!cls) return nil;
+    id r = [[cls alloc] init];
+    if ([r respondsToSelector:@selector(setVideoId:)]) [r setValue:videoID forKey:@"videoId"];
+    YTICommand *endpoint = [%c(YTICommand) watchNavigationEndpointWithVideoID:videoID];
+    if (endpoint && [r respondsToSelector:@selector(setNavigationEndpoint:)])
+        [r setValue:endpoint forKey:@"navigationEndpoint"];
+    return r;
+}
+
+// Returns YES if the item reached the native queue. Never throws: every step is guarded, because
+// a spike that can crash the app is a spike nobody will leave switched on.
+static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
+    if (!ytlBool(@"nativeQueue") || !videoID.length) return NO;
+    @try {
+        NSString *why = nil; id panel = nil;
+        id<YTLNativeQueueChain> items = ytlNativeQueueItems(&why, &panel);
+        if (!items) {
+            YTLLogW(YTLCatQueue, @"native-queue: chain broken at -- %@", why);
+            return NO;
+        }
+        NSUInteger before = [items respondsToSelector:@selector(count)] ? [items count] : 0;
+        id renderer = ytlBuildPanelVideoRenderer(videoID);
+        if (!renderer) { YTLLogW(YTLCatQueue, @"native-queue: could not build a panel renderer"); return NO; }
+        id qi = (id)%c(YTQueueItem);
+        if (![qi respondsToSelector:@selector(queueItemWithPlaylistPanelVideoRenderer:)]) {
+            YTLLogW(YTLCatQueue, @"native-queue: YTQueueItem has no +queueItemWithPlaylistPanelVideoRenderer:");
+            return NO;
+        }
+        id item = [qi queueItemWithPlaylistPanelVideoRenderer:renderer];
+        if (!item) { YTLLogW(YTLCatQueue, @"native-queue: YTQueueItem build returned nil for %@", videoID); return NO; }
+
+        BOOL ok = playNext && [items respondsToSelector:@selector(insertQueueItem:atIndex:)]
+                ? [items insertQueueItem:item atIndex:0]
+                : [items appendQueueItem:item];
+        NSUInteger after = [items respondsToSelector:@selector(count)] ? [items count] : 0;
+
+        // The count is the only honest proof. A method that returns YES and leaves the queue the
+        // same length has not queued anything.
+        if (!ok || after <= before) {
+            YTLLogW(YTLCatQueue, @"native-queue: %@ REFUSED %@ (ret=%d, count %lu -> %lu)",
+                    NSStringFromClass([(id)items class]), videoID, ok,
+                    (unsigned long)before, (unsigned long)after);
+            return NO;
+        }
+        BOOL shows = [panel respondsToSelector:@selector(shouldShowPlaylist)]
+                   ? [(id<YTLNativeQueueChain>)panel shouldShowPlaylist] : NO;
+        if ([panel respondsToSelector:@selector(refreshPlaylistCollectionViewController)])
+            [(id<YTLNativeQueueChain>)panel refreshPlaylistCollectionViewController];
+        YTLLogW(YTLCatQueue, @"native-queue: ACCEPTED %@ (%@, count %lu -> %lu, "
+                             @"shouldShowPlaylist=%d) -- panel %@",
+                videoID, playNext ? @"insert@0" : @"append",
+                (unsigned long)before, (unsigned long)after, shows,
+                shows ? @"should be visible" : @"will stay HIDDEN (singleton?)");
+        return YES;
+    } @catch (NSException *e) {
+        YTLLogE(YTLCatQueue, @"native-queue: threw %@ -- %@", e.name, e.reason);
+        return NO;
+    }
+}
+
 static void ytlPresentQueueViewer(void) {
     YTLQueueViewController *vc = [YTLQueueViewController new];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
@@ -1890,6 +2053,22 @@ static void ytlPresentQueueViewer(void) {
 @end
 // True when we should drive the paddles: queue enabled + non-empty + a singleton video (not a
 // real playlist). Everything below hangs off this -- no subview added, so iSB is untouched.
+// Why the paddles are NOT ours, in words, for the one place that should say so out loud (an
+// actual paddle press). Deliberately NOT called from ytlQueuePaddlesActive(): that runs on every
+// overlay redraw, and a line per redraw would bury the one line per press that means something.
+static NSString *ytlQueuePaddleStandDownReason(void) {
+    if (!ytlBool(@"enableQueue"))  return @"enableQueue off";
+    if (!ytlBool(@"queuePaddles")) return @"queuePaddles off";
+    YTPlayerViewController *pvc = gYTLPlayer;
+    if (!pvc) return @"no live player tracked";
+    if (![pvc respondsToSelector:@selector(playlistControlsHidden)])
+        return [NSString stringWithFormat:@"%@ has no -playlistControlsHidden (renamed?)",
+                NSStringFromClass([pvc class])];
+    if (![(id<YTLPlayerNav>)pvc playlistControlsHidden])
+        return @"YouTube says this video is in a playlist/mix, so the native paddles own them";
+    return @"unknown";
+}
+
 static BOOL ytlQueuePaddlesActive(void) {
     if (!ytlBool(@"enableQueue") || !ytlBool(@"queuePaddles") || [YTLQueueManager shared].count == 0) return NO;
     // Use the tracked live player, NOT overlay.playerViewController: YTMainAppControlsOverlayView has
@@ -1910,18 +2089,33 @@ static BOOL ytlQueuePaddlesActive(void) {
 - (void)didPressNext:(id)next {
     if (ytlQueuePaddlesActive()) {
         NSString *vid = [[YTLQueueManager shared] dequeue];
-        YTLDBG(@"overlay-next: play queued %@ (remaining=%lu)", vid, (unsigned long)[YTLQueueManager shared].count);
+        YTLLogI(YTLCatQueue, @"next paddle: playing queued %@ (%lu left)",
+                vid, (unsigned long)[YTLQueueManager shared].count);
         if (vid.length) { gYTLQueueEngaged = YES; ytlPlayVideoID(vid, gYTLPlayer); return; }
     }
-    YTLDBG(@"overlay-next: defer to native (count=%lu)", (unsigned long)[YTLQueueManager shared].count);
+    // Warn, and only on an actual press: the user queued something and asked for the next one,
+    // and we are about to play YouTube's pick instead. That is the feature failing to do what it
+    // was told, which is exactly what Warn is for -- and it ships, so a report of "the queue
+    // sometimes doesn't work" is answerable from the build the reporter already has.
+    NSUInteger pending = [YTLQueueManager shared].count;
+    if (pending)
+        YTLLogW(YTLCatQueue, @"next paddle: %lu queued but the paddles are stood down (%@) "
+                             @"-- playing YouTube's next instead",
+                (unsigned long)pending, ytlQueuePaddleStandDownReason());
+    else
+        YTLLogD(YTLCatQueue, @"next paddle: queue empty, native navigation");
     %orig;
 }
 - (void)didPressPrevious:(id)previous {
     if (ytlQueuePaddlesActive()) {
-        YTLDBG(@"overlay-prev: open queue viewer");
+        YTLLogI(YTLCatQueue, @"prev paddle: opening queue viewer");
         ytlPresentQueueViewer();
         return;
     }
+    NSUInteger pending = [YTLQueueManager shared].count;
+    if (pending)
+        YTLLogW(YTLCatQueue, @"prev paddle: %lu queued but the paddles are stood down (%@)",
+                (unsigned long)pending, ytlQueuePaddleStandDownReason());
     %orig;
 }
 %end
@@ -2997,6 +3191,7 @@ static id ytlInjectQueueActions(id actions, id renderers, UIView *fromView, id r
     [rows addObject:[%c(YTActionSheetAction) actionWithTitle:LOC(@"QueuePlayNext")
         iconImage:ytlQueueRowIcon(@[@(YT_QUEUE_PLAY_NEXT)], @[@"ic_queue_play_next", @"youtube_outline_experimental/queue_24pt"], @"text.insert") style:0 handler:^{
         [q enqueueNext:videoID];
+        ytlNativeQueueAppend(videoID, YES);              // spike, no-op unless nativeQueue is on
         if (ytlVideoIsActive()) gYTLQueueEngaged = YES;   // auto-continue only if something's already playing
         toast(@"QueuedPlayNext");
     }]];
@@ -3011,6 +3206,7 @@ static id ytlInjectQueueActions(id actions, id renderers, UIView *fromView, id r
         [rows addObject:[%c(YTActionSheetAction) actionWithTitle:LOC(@"QueuePlayLast")
             iconImage:ytlQueueRowIcon(@[@63, @895], @[@"ic_add_to_queue", @"youtube_outline/list_queue_24pt", @"youtube_outline_experimental/queue_last_24pt"], @"text.append") style:0 handler:^{
             [q enqueue:videoID];
+            ytlNativeQueueAppend(videoID, NO);           // spike, no-op unless nativeQueue is on
             if (ytlVideoIsActive()) gYTLQueueEngaged = YES;
             toast(@"AddedToQueue");
         }]];

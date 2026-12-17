@@ -68,6 +68,8 @@
 "ExportPipLog" = "Export PiP log";
 "ClearPipLog" = "Clear PiP log";
 "PipLogEmpty" = "PiP log is empty";
+"NativeQueue" = "Use YouTube's own queue (experimental)";
+"NativeQueueDesc" = "Also add queued videos to YouTube's real queue, so they show in the native Up next panel. Experimental: our own queue keeps working either way. Turn on Log level (WRN) and Export the log to see whether YouTube accepted them.";
 "LogLevel" = "Log level";
 "LogLevelDesc" = "How much LibreYTLite writes to its diagnostic log. Off is normal. Raise it to WRN or ERR to catch a feature quietly breaking after a YouTube update, then Export the log. Higher levels exist only in instrumented builds.";
 "LogCategories" = "Log categories";

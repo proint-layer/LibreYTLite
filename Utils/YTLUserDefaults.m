@@ -35,6 +35,9 @@ static NSString *const kDefaultsSuiteName = @"com.dvntm.ytlite";
         @"enableQueue": @YES,
         @"queuePaddles": @YES,
         @"replaceNativeQueue": @YES,
+        // Spike: route queue adds to YouTube's OWN queue as well as ours. Off until the
+        // on-device log says the native append is accepted -- see ytlNativeQueueAppend.
+        @"nativeQueue": @NO,
         // 0=off 1=error 2=warn 3=info 4=debug 5=trace. The macro -- not a literal -- because
         // ytlLogRefreshSettings() falls back to the same one when the key is missing, and the two
         // disagreeing is how a debug build ends up compiling every log level in and then saying
