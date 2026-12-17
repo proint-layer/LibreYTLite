@@ -5,34 +5,45 @@
 #
 #   tools/flagdbg-ipa.sh <patched-input.ipa> [output.ipa]          # MODE=flag (default)
 #   MODE=post tools/flagdbg-ipa.sh <patched.ipa> [out.ipa]         # -DYTL_POST_DEBUG
+#   MODE=release tools/flagdbg-ipa.sh <patched.ipa> [out.ipa]      # clean, runtime-gated logging
 #
 # The two instrumentations are separate builds with separate markers, and mixing them up wastes a
 # whole install round -- so the marker each mode expects is ASSERTED on the built dylib and again
 # on the spliced copy. A dylib that lacks its mode's marker is an instrument that will log nothing,
 # which on device is indistinguishable from "the hook never fired" (AGENTS.md §8).
 #
-#   flag -> FLAG_DEBUG=1              markers: FLAGRISK   (flag-hazard sweep, tools/flagsweep.sh)
-#   post -> -DYTL_POST_DEBUG          markers: YTLITE     (YTLDBG traces, read with `log stream`)
+#   flag    -> FLAG_DEBUG=1           markers: FLAGRISK   (flag-hazard sweep, tools/flagsweep.sh)
+#   post    -> -DYTL_POST_DEBUG       markers: YTLITE     (YTLDBG traces, read with `log stream`)
+#   release -> no flags               markers: NONE       (the shipped build)
+#
+# `release` is here because a shipped build is now a diagnostic target in its own right: YTLLog
+# compiles Error and Warn into release and gates them at RUNTIME (Settings -> About -> Log level),
+# so a drift sweep can be run against the exact binary people are running instead of a debug build
+# that may not reproduce the problem. For that mode the marker assertion is INVERTED -- finding a
+# YTLITE string in a release dylib is the failure, and it is the same check the project ships by.
 #
 # cyan rewrites the tweak's CydiaSubstrate dependency to @rpath; a fresh Theos build still points
 # at /Library/Frameworks, so we redo that one rewrite here. Signatures are invalidated on purpose
 # -- re-sign the result before installing.
 set -euo pipefail
-IN="${1:?usage: [MODE=flag|post] tools/flagdbg-ipa.sh <patched.ipa> [out.ipa]}"
+IN="${1:?usage: [MODE=flag|post|release] tools/flagdbg-ipa.sh <patched.ipa> [out.ipa]}"
 MODE="${MODE:-flag}"
 case "$MODE" in
-  flag) BUILD_ARGS=(FLAG_DEBUG=1);                            MARKER=FLAGRISK; SUFFIX=flagdbg ;;
-  post) BUILD_ARGS=(ADDITIONAL_CFLAGS=-DYTL_POST_DEBUG);      MARKER=YTLITE;   SUFFIX=postdbg ;;
-  *)    echo "!! MODE must be 'flag' or 'post' (got '$MODE')"; exit 1 ;;
+  flag)    BUILD_ARGS=(FLAG_DEBUG=1);                         MARKER=FLAGRISK; WANT=some; SUFFIX=flagdbg ;;
+  post)    BUILD_ARGS=(ADDITIONAL_CFLAGS=-DYTL_POST_DEBUG);   MARKER=YTLITE;   WANT=some; SUFFIX=postdbg ;;
+  release) BUILD_ARGS=();                                     MARKER=YTLITE;   WANT=none; SUFFIX=release ;;
+  *)    echo "!! MODE must be 'flag', 'post' or 'release' (got '$MODE')"; exit 1 ;;
 esac
 OUT="${2:-${IN%.ipa}_${SUFFIX}.ipa}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
 
 cd "$REPO"
-make clean package DEBUG=0 FINALPACKAGE=1 "${BUILD_ARGS[@]}" >/dev/null
+# ${a[@]+"${a[@]}"} not "${a[@]}": macOS still ships bash 3.2, where expanding an EMPTY array
+# under `set -u` is an unbound-variable error. MODE=release passes no build args at all.
+make clean package DEBUG=0 FINALPACKAGE=1 ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} >/dev/null
 DEB=$(ls -t packages/com.dvntm.ytlite_*.deb | head -1)
-echo "==> built $DEB (MODE=$MODE, expecting $MARKER markers)"
+echo "==> built $DEB (MODE=$MODE, expecting $([ "$WANT" = none ] && echo "NO" || echo "$MARKER") markers)"
 
 MEMBER=$(ar t "$DEB" | grep '^data.tar')
 case "$MEMBER" in
@@ -44,8 +55,13 @@ esac
 DYLIB="$WORK/Library/MobileSubstrate/DynamicLibraries/YTLite.dylib"
 [ -f "$DYLIB" ] || { echo "!! no YTLite.dylib in $DEB"; exit 1; }
 marks=$(strings -a "$DYLIB" | grep -c "$MARKER" || true)
-[ "$marks" -ne 0 ] || { echo "!! built dylib carries no $MARKER markers -- wrong MODE or a stale build"; exit 1; }
-echo "==> $marks $MARKER markers in the built dylib"
+if [ "$WANT" = none ]; then
+  [ "$marks" -eq 0 ] || { echo "!! release dylib carries $marks $MARKER markers -- a debug flag leaked in"; exit 1; }
+  echo "==> 0 $MARKER markers in the built dylib (clean release)"
+else
+  [ "$marks" -ne 0 ] || { echo "!! built dylib carries no $MARKER markers -- wrong MODE or a stale build"; exit 1; }
+  echo "==> $marks $MARKER markers in the built dylib"
+fi
 
 install_name_tool -change /Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate \
                           @rpath/CydiaSubstrate.framework/CydiaSubstrate "$DYLIB" 2>/dev/null
@@ -62,6 +78,11 @@ cp "$DYLIB" "$WORK/stage/Payload/YouTube.app/Frameworks/YTLite.dylib"
 # Prove the swap actually landed -- this is exactly the failure mode the line above fixes.
 unzip -p "$OUT_ABS" "Payload/YouTube.app/Frameworks/YTLite.dylib" > "$WORK/verify.dylib"
 vmarks=$(strings -a "$WORK/verify.dylib" | grep -c "$MARKER" || true)
-[ "$vmarks" -ne 0 ] || { echo "!! swap did not land in $OUT ($MARKER missing from the spliced copy)"; exit 1; }
+# In release the marker count cannot prove the swap landed (0 is also what the OLD dylib would
+# give), so cmp against the freshly built one is the only real proof. It is the authoritative
+# check in every mode -- the marker count just names the failure more usefully when it differs.
+if [ "$WANT" != none ]; then
+  [ "$vmarks" -ne 0 ] || { echo "!! swap did not land in $OUT ($MARKER missing from the spliced copy)"; exit 1; }
+fi
 cmp -s "$DYLIB" "$WORK/verify.dylib" || { echo "!! spliced dylib differs from the built one"; exit 1; }
-echo "==> wrote $OUT (MODE=$MODE, $vmarks $MARKER markers verified in place)"
+echo "==> wrote $OUT (MODE=$MODE, $vmarks $MARKER markers, spliced copy byte-identical to the build)"
