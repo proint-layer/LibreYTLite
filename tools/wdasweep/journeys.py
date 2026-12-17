@@ -129,12 +129,22 @@ def j_queue(s):
         # If the sheet is somehow still up, get rid of it before the next pass.
         step(s, "dismiss leftovers", lambda: s.swipe(200, 700, 200, 870, 0.3) is not None)
         step(s, "dwell", sleep_(2))
+        # Scroll on so the next long-press lands on a DIFFERENT video. Pressing the same cell
+        # twice offers "Remove from queue" instead of "Play next" (the row is deliberately not
+        # shown for something already queued), so the second pass found nothing to tap.
+        step(s, "scroll to a new cell", lambda: s.swipe(200, 620, 200, 300, 0.3) is not None)
+        step(s, "dwell", sleep_(2))
     step(s, "open a video", lambda: open_video())
     step(s, "dwell", sleep_(9))
     step(s, "shot", lambda: (s.shot("queue_player"), True)[1])
     step(s, "tap player (reveal paddles)", lambda: s.tap(200, 180) is not None)
     step(s, "dwell", sleep_(3))
     step(s, "shot", lambda: (s.shot("queue_paddles"), True)[1])
+    # The point of the whole journey: -didPressNext: only runs if something actually presses the
+    # paddle. Without this the queue hooks stay cold and the log says nothing about them.
+    step(s, "press NEXT paddle", lambda: tap_pred(s, "label CONTAINS[c] 'next video' OR label CONTAINS[c] 'next item' OR name CONTAINS[c] 'next'", 6))
+    step(s, "dwell", sleep_(8))
+    step(s, "shot", lambda: (s.shot("queue_after_next"), True)[1])
 
 def j_settings(s):
     """SETTINGS UI -- noHints, plus the five Settings.x KVC sites that were unguarded
