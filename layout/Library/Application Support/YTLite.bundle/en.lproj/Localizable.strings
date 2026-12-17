@@ -68,6 +68,14 @@
 "ExportPipLog" = "Export PiP log";
 "ClearPipLog" = "Clear PiP log";
 "PipLogEmpty" = "PiP log is empty";
+"LogLevel" = "Log level";
+"LogLevelDesc" = "How much LibreYTLite writes to its diagnostic log. Off is normal. Raise it to WRN or ERR to catch a feature quietly breaking after a YouTube update, then Export the log. Higher levels exist only in instrumented builds.";
+"LogCategories" = "Log categories";
+"LogCategoriesDesc" = "Which parts of the tweak are allowed to log. Turn the rest off to keep a trace readable.";
+"ExportLog" = "Export log";
+"ClearLog" = "Clear log";
+"LogEmpty" = "Log is empty";
+"All" = "All";
 "QueuePlayNext" = "Play next in queue";
 "QueuePlayLast" = "Play last in queue";
 "QueuedPlayNext" = "Playing next";

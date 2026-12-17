@@ -4605,6 +4605,11 @@ static NSURL *newCoverURL(NSURL *originalURL) {
 %end
 
 %ctor {
+    // Read logLevel/logCats before anything else can log. ytlLogEnabled() self-initialises too,
+    // but doing it here means the very first line of a launch is already correctly gated rather
+    // than relying on whichever hook happens to fire first.
+    ytlLogRefreshSettings();
+    YTLLogI(YTLCatCore, @"LibreYTLite %@ loaded", @(OS_STRINGIFY(TWEAK_VERSION)));
     YTLDBG(@"YTLite loaded (debug build)");
 
 #if defined(YTL_FLAG_DEBUG)
