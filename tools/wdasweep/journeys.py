@@ -1,0 +1,162 @@
+"""One journey per flag cluster. This is the part that rots as YouTube moves."""
+import time
+from .actions import (HOME_BTN, SHORTS_BTN, YOU_BTN, CELL, step, tap_name, tap_pred,
+                      first_rect, tap_kebab, open_video, sleep_, reset)
+
+def j_feed(s):
+    """FEED + TAB BAR + FEED HEADER + launch cold-config. ~26 flags."""
+    step(s, "reset to Home", lambda: reset(s))
+    step(s, "go Home", lambda: tap_name(s, HOME_BTN, 8))
+    step(s, "settle", sleep_(4))
+    for i in range(3):
+        step(s, "scroll feed %d" % (i + 1), lambda: s.swipe(200, 620, 200, 240, 0.30) is not None)
+        step(s, "dwell", sleep_(2))
+    step(s, "scroll back up", lambda: s.swipe(200, 300, 200, 660, 0.30) is not None)
+    step(s, "visit Subscriptions", lambda: tap_name(s, "id.ui.pivotbar.FEsubscriptions.button", 6))
+    step(s, "dwell", sleep_(3))
+    step(s, "back Home", lambda: tap_name(s, HOME_BTN, 6))
+    step(s, "shot", lambda: (s.shot("feed"), True)[1])
+
+def j_watch(s):
+    """PLAYER / WATCH -- the biggest uncovered cluster (36 flags).
+    Targets: videoEndTime -> 24hrFormat, redProgressBar, noWatermarks,
+    wiFiQualityIndex/autoQuality, noPlayerRemix/Clip/DownloadButton (via the
+    scrollable action bar), dontSnapToChapter, noTwoFingerSnapToChapter."""
+    step(s, "reset to Home", lambda: reset(s))
+    step(s, "open video by URL", lambda: open_video())
+    step(s, "play 15s", sleep_(15))
+    step(s, "tap player (overlay)", lambda: s.tap(200, 150) is not None)
+    step(s, "dwell for end-time tick", sleep_(6))
+    step(s, "scroll action bar", lambda: s.swipe(330, 300, 70, 300, 0.35) is not None)
+    step(s, "dwell", sleep_(3))
+    step(s, "scrub (snap-to-chapter)", lambda: s.swipe(120, 232, 300, 232, 0.5) is not None)
+    step(s, "dwell", sleep_(4))
+    step(s, "scroll to comments", lambda: s.swipe(200, 620, 200, 300, 0.30) is not None)
+    step(s, "dwell", sleep_(4))
+    step(s, "shot", lambda: (s.shot("watch"), True)[1])
+
+def j_fullscreen(s):
+    """portraitFullscreen / allowedFullScreenOrientations, and the noFeedRotation
+    interaction (the two are opposite in spirit -- verify fullscreen still works)."""
+    step(s, "open video", lambda: open_video())
+    step(s, "dwell", sleep_(10))
+    step(s, "tap player", lambda: s.tap(200, 150) is not None)
+    step(s, "dwell", sleep_(2))
+    step(s, "fullscreen button", lambda: tap_pred(s,
+        "label CONTAINS[c] 'full screen' OR label CONTAINS[c] 'fullscreen'", 6))
+    step(s, "dwell", sleep_(6))
+    step(s, "shot", lambda: (s.shot("fullscreen"), True)[1])
+    step(s, "exit fullscreen", lambda: tap_pred(s, "label CONTAINS[c] 'exit full'", 5)
+         or s.tap(30, 40) is not None)
+    step(s, "dwell", sleep_(3))
+
+def j_pip(s):
+    """PIP -- the user-reported bug, and the region the last sweep could not see at all.
+    `ytlPipRearm` was read ZERO times previously, so the re-entry fix was never
+    exercised. background(N) is the automated equivalent of the home swipe that
+    triggers auto-PiP; returning is the 'come back and retry' the fix automates.
+    Three cycles because the reported failure is intermittent and shows on re-entry,
+    not the first entry."""
+    step(s, "reset to Home", lambda: reset(s))
+    step(s, "ensure video playing", lambda: open_video())
+    step(s, "play 10s", sleep_(10))
+    for i in (1, 2, 3):
+        step(s, "background 8s (cycle %d)" % i, lambda: s.background(8) is not None)
+        step(s, "settle after return", sleep_(5))
+        step(s, "shot", lambda: (s.shot("pip_cycle%d" % i), True)[1])
+
+def j_menu(s):
+    """MENU (kebab sheet) -- 8 remove*Menu flags, reached from a feed cell's ... button."""
+    step(s, "reset to Home", lambda: reset(s))
+    step(s, "go Home", lambda: tap_name(s, HOME_BTN, 8))
+    step(s, "settle", sleep_(4))
+    step(s, "tap kebab", lambda: tap_kebab(s, 10))
+    step(s, "dwell for sheet", sleep_(4))
+    step(s, "shot", lambda: (s.shot("menu"), True)[1])
+    step(s, "dismiss", lambda: s.swipe(200, 700, 200, 860, 0.3) is not None)
+    step(s, "dwell", sleep_(2))
+
+def j_share(s):
+    """SHARE -- noShareChunk (the si= strip, incl. the _UIConcretePasteboard setters)."""
+    step(s, "reset to Home", lambda: reset(s))
+    step(s, "open video", lambda: open_video())
+    step(s, "dwell", sleep_(8))
+    step(s, "tap Share", lambda: tap_pred(s, "label CONTAINS[c] 'share'", 8))
+    step(s, "dwell for sheet", sleep_(5))
+    step(s, "shot", lambda: (s.shot("share_sheet"), True)[1])
+    step(s, "tap Copy link", lambda: tap_pred(s, "label CONTAINS[c] 'copy link'", 6))
+    step(s, "dwell", sleep_(3))
+    step(s, "shot", lambda: (s.shot("share_after"), True)[1])
+    step(s, "dismiss", lambda: tap_pred(s, "label CONTAINS[c] 'close' OR label CONTAINS[c] 'cancel'", 4)
+         or s.swipe(200, 700, 200, 860, 0.3) is not None)
+
+def j_shorts(s):
+    """SHORTS -- 9 flags incl. shortsProgress, hideShortsActionBar, pinchToFullscreenShorts.
+    Needs hideShorts/removeShorts/shortsOnlyMode forced OFF (the `nav` profile)."""
+    step(s, "reset to Home", lambda: reset(s))
+    step(s, "tap Shorts tab", lambda: tap_name(s, SHORTS_BTN, 10))
+    step(s, "dwell", sleep_(9))
+    for i in (1, 2):
+        step(s, "swipe to next short %d" % i, lambda: s.swipe(200, 640, 200, 180, 0.25) is not None)
+        step(s, "dwell", sleep_(7))
+    step(s, "shot", lambda: (s.shot("shorts"), True)[1])
+    step(s, "leave Shorts", lambda: tap_name(s, HOME_BTN, 6))
+
+def j_queue(s):
+    """QUEUE -- enableQueue/queuePaddles, and the nativeQueue spike.
+
+    None of the other journeys ever put anything IN the queue, so every queue hook stayed
+    cold and the spike could not fire. This one long-presses a feed cell to raise our
+    injected sheet (YouTube's own cell menu is a custom action we cannot invoke -- see
+    tap_kebab), takes "Play next", then opens a video so the paddles are on screen.
+    """
+    step(s, "reset to Home", lambda: reset(s))
+    step(s, "settle", sleep_(3))
+    for n in range(2):
+        def press():
+            r = first_rect(s, CELL)
+            if not r: return False
+            # Centre of the thumbnail, well away from the title row's kebab.
+            x = int(r["x"] + r["width"] * 0.5)
+            y = int(r["y"] + r["height"] * 0.35)
+            s.hold(x, y, 1.0)          # our minimumPressDuration is 0.4
+            return "hold(%d,%d)" % (x, y)
+        step(s, "long-press cell %d" % (n + 1), press)
+        step(s, "dwell for sheet", sleep_(3))
+        step(s, "shot", lambda: (s.shot("queue_sheet_%d" % (n + 1)), True)[1])
+        step(s, "tap Play next", lambda: tap_pred(s, "label CONTAINS[c] 'play next'", 6))
+        step(s, "dwell", sleep_(3))
+        # If the sheet is somehow still up, get rid of it before the next pass.
+        step(s, "dismiss leftovers", lambda: s.swipe(200, 700, 200, 870, 0.3) is not None)
+        step(s, "dwell", sleep_(2))
+    step(s, "open a video", lambda: open_video())
+    step(s, "dwell", sleep_(9))
+    step(s, "shot", lambda: (s.shot("queue_player"), True)[1])
+    step(s, "tap player (reveal paddles)", lambda: s.tap(200, 180) is not None)
+    step(s, "dwell", sleep_(3))
+    step(s, "shot", lambda: (s.shot("queue_paddles"), True)[1])
+
+def j_settings(s):
+    """SETTINGS UI -- noHints, plus the five Settings.x KVC sites that were unguarded
+    (_orderedCategories, _touchFeedbackController, _switch, _settingsViewControllerDelegate).
+    Those run in -layoutSubviews for every cell, so scrolling the list is the point."""
+    step(s, "reset to Home", lambda: reset(s))
+    step(s, "tap You tab", lambda: tap_name(s, YOU_BTN, 8))
+    step(s, "dwell", sleep_(4))
+    step(s, "tap Settings", lambda: tap_pred(s, "label CONTAINS[c] 'settings'", 8))
+    step(s, "dwell", sleep_(5))
+    step(s, "shot", lambda: (s.shot("settings"), True)[1])
+    step(s, "open LibreYTLite", lambda: tap_pred(s,
+        "label CONTAINS[c] 'ytlite' OR label CONTAINS[c] 'libreyt'", 8))
+    step(s, "dwell", sleep_(4))
+    for i in range(3):
+        step(s, "scroll settings %d" % (i + 1), lambda: s.swipe(200, 620, 200, 260, 0.30) is not None)
+        step(s, "dwell", sleep_(2))
+    step(s, "shot", lambda: (s.shot("settings_ytlite"), True)[1])
+    step(s, "back Home", lambda: tap_name(s, HOME_BTN, 6))
+
+JOURNEYS = {
+    "feed": j_feed, "watch": j_watch, "fullscreen": j_fullscreen, "pip": j_pip,
+    "menu": j_menu, "share": j_share, "shorts": j_shorts, "settings": j_settings,
+    "queue": j_queue,
+}

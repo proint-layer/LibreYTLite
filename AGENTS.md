@@ -30,6 +30,15 @@ Utils/
 layout/Library/Application Support/YTLite.bundle/
                     Localization (.lproj/Localizable.strings) + assets, staged into the package
 tweaks/             Optional features as git submodules (see .gitmodules)
+tools/              Build + on-device verification harnesses (§8)
+  flagdbg-ipa.sh    Splice a freshly built dylib into an already-patched IPA
+                    (MODE=flag | post | release), asserting the right markers landed
+  wdadrive.py       CLI front door for the WebDriverAgent UI sweep
+  wdasweep/         …and the harness behind it, one concern per module:
+                    config, wda (HTTP + session), device (devicectl file I/O +
+                    the log gate), tree, actions (selectors + gestures),
+                    journeys, profiles, report, run
+  flagsweep.sh      Launch-only flag sweep; pipcold/piphunt: PiP capture
 .github/workflows/build.yml   CI: build tweaks + inject into IPA
 ```
 
@@ -139,6 +148,10 @@ The loop for a new hook / feature / bug fix:
 5. **Ship clean.** Rebuild *without* `-DYTL_POST_DEBUG` (Info/Debug/Trace compile to nothing) and confirm **0 `[YTLITE]` strings** in the shipped dylib. Leave the log calls in the source — they cost nothing in release and are the instrumentation for the next change.
 
 Jumping straight to a clean build and asserting "fixed" is exactly how silent dead hooks ship. When in doubt, log it and look.
+
+**Driving the UI.** `tools/wdadrive.py run` sweeps the app with WebDriverAgent — one *journey* per flag cluster, because a launch-only run never evaluates anything behind the watch page, the kebab, Shorts or settings. Edit the module that owns what you are changing: the journeys rot every time YouTube moves a button, and they live in `tools/wdasweep/journeys.py`, away from the plumbing. Two standing lessons are baked in: **verify a selector against a live tree before trusting it** (`eml.overflow_button` ceased to exist in 21.36.6 — the kebab is an accessibility *custom action* now, with no node of its own), and **never screenshot blind** — `/screenshot` captures the whole device, so a journey that wanders out of YouTube photographs whatever the user has open. `shot()` refuses unless the app under test is frontmost.
+
+`set_log_level()` raises YTLLog's runtime gate by editing the defaults plist in the app container, so a sweep can instrument a build it did not compile — including a release build (§9). Zero `FLAGREAD` keys means the build has no `FLAGREAD`, not that the sweep reached nothing.
 
 **Worked example — the ELM subsystem.** `re/ELM_RE.md` maps YouTube's ELM (Element) UI framework (the kebab menu, feed cells, cell long-press menus) and `re/ELMTrace.x` is a dedicated dynamic-validation harness for it (opt-in: `make package ELM_RE=1`; excluded from all normal builds). It also captures a step-1 lesson worth internalizing: **verify argument *types*, not just selectors.** The ELM command object crosses the C++/ObjC boundary as a `const void *` on `ELMController`/`ELMCommandResolver` — hooking it as `(id)` and messaging it crashes. `ipsw class-dump <MachO> --class '^Name$'` gives typed signatures; the plain `--objc` dump does not.
 
