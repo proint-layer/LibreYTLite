@@ -80,6 +80,30 @@ def first_rect(s, name):
     w(src)
     return found[0] if found else None
 
+def safe_cell_rect(s, timeout=8):
+    """First feed cell that is comfortably ON SCREEN, not merely present in the tree.
+
+    first_rect() returns the first match in tree order, which after a scroll is routinely a cell
+    sliding under the header -- a long-press at y=124 landed on chrome, the sheet never opened,
+    and "tap Play next" failed twice in a row while looking like a tweak bug. Require the whole
+    cell to sit below the header and above the tab bar.
+    """
+    end = time.time() + timeout
+    while time.time() < end:
+        src = s.source()
+        found = []
+        def w(n):
+            if not isinstance(n, dict): return
+            if (n.get("name") or "") == CELL:
+                r = n.get("rect") or {}
+                if r.get("width", 0) > 40 and r.get("height", 0) > 120 and 200 < r.get("y", 0) < 620:
+                    found.append(r)
+            for c in (n.get("children") or []): w(c)
+        w(src)
+        if found: return found[0]
+        time.sleep(0.6)
+    return None
+
 def tap_kebab(s, timeout=10):
     """Open a feed cell's ... menu without an identifier for it (see KEBAB above)."""
     end = time.time() + timeout
