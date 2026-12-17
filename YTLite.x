@@ -96,6 +96,46 @@ static BOOL ytlStringHasPostImageMarker(NSString *s) {
          || [s containsString:YTL_POST_IMAGE_MARKER_CURRENT]);
 }
 
+// FRAGMENT-LIST DRIFT WATCH (shared)
+//
+// This file matches `-[... description]` against lists of candidate EML fragments in four places,
+// and every one of them is a heuristic a SERVER-side YouTube change can break. Nothing catches
+// that: the binary is untouched, so no selector check fires, no cast fails, nothing crashes. The
+// feature just quietly stops working and keeps reporting success.
+//
+// We cannot log what we failed to recognise -- by definition we did not recognise it. What we can
+// observe is the shape of our own answers over a window: a list that matched NOTHING is a list
+// that has stopped working, and fragments that have never once fired in a whole session are
+// probably already dead and worth re-deriving from the binary (§7).
+//
+// The gate is checked first so the counters stay completely cold -- not just unprinted -- when
+// nobody has asked. These sit on per-element paths.
+typedef struct { NSUInteger total, hits; uint32_t fired; } YTLFragStats;
+
+static void ytlFragmentNote(YTLFragStats *st, YTLLogCat cat, NSString *tag,
+                            NSArray<NSString *> *fragments, NSInteger hitIdx, NSUInteger window) {
+    if (!ytlLogEnabled(YTLLogLevelWarn, cat)) return;
+    st->total++;
+    if (hitIdx >= 0) {
+        st->hits++;
+        if (hitIdx < 32) st->fired |= (1u << hitIdx);
+    }
+    if (st->total < window) return;
+    NSMutableArray *dead = [NSMutableArray array];
+    for (NSUInteger i = 0; i < fragments.count && i < 32; i++)
+        if (!(st->fired & (1u << i))) [dead addObject:fragments[i]];
+    if (st->hits == 0)
+        YTLLogW(cat, @"%@: 0/%lu matched -- this list is dead, re-derive it [%@]",
+                tag, (unsigned long)st->total, [fragments componentsJoinedByString:@","]);
+    else
+        YTLLogD(cat, @"%@: %lu/%lu matched, neverFired=[%@]",
+                tag, (unsigned long)st->hits, (unsigned long)st->total,
+                [dead componentsJoinedByString:@","]);
+    // `fired` deliberately survives the window: "never fired" has to mean never, in this whole
+    // session, not "not in the last 200 elements" -- which would be true of almost everything.
+    st->total = st->hits = 0;
+}
+
 // POST-IMAGE URL DRIFT WATCH
 //
 // This heuristic has already been broken once by a server-side change, and the break was silent:
@@ -766,22 +806,36 @@ static void ytlStartPiPNow(void) {
     NSArray *ads = @[@"brand_promo", @"text_search_ad", @"feed_ad_metadata",
                      @"statement_banner", @"ad_badge", @"promoted_sparkles_text_search_ad",
                      @"ads_video_bar"];
-    for (NSString *ad in ads) {
-        if (ytlBool(@"noAds") && [description containsString:ad])
-            return [NSData data];
+    // Note this is a SECOND, shorter ad list than isAdElementRenderer's -- deliberately, per the
+    // warning above -- so it drifts on its own schedule and needs its own watch. Only counted
+    // when noAds is actually on: with the feature off, zero matches is the correct answer and a
+    // "this list is dead" warning would be pure noise.
+    if (ytlBool(@"noAds")) {
+        NSInteger adHit = -1;
+        for (NSUInteger i = 0; i < ads.count; i++)
+            if ([description containsString:ads[i]]) { adHit = (NSInteger)i; break; }
+        static YTLFragStats adStats;
+        ytlFragmentNote(&adStats, YTLCatAds, @"section-ads", ads, adHit, 200);
+        if (adHit >= 0) return [NSData data];
     }
 
     NSArray *shortsToRemove = @[@"shorts_shelf.eml", @"shorts_video_cell.eml", @"6Shorts"];
-    for (NSString *shorts in shortsToRemove) {
-        if (ytlBool(@"hideShorts") && [description containsString:shorts] && ![description containsString:@"history*"])
-            return nil;
+    if (ytlBool(@"hideShorts")) {
+        NSInteger shortsHit = -1;
+        for (NSUInteger i = 0; i < shortsToRemove.count; i++)
+            if ([description containsString:shortsToRemove[i]]) { shortsHit = (NSInteger)i; break; }
+        static YTLFragStats shortsStats;
+        ytlFragmentNote(&shortsStats, YTLCatShorts, @"hide-shorts", shortsToRemove, shortsHit, 200);
+        // The history* exclusion is applied AFTER the watch on purpose: a shelf we matched and
+        // then spared is still evidence the fragment is alive, which is what the watch is for.
+        if (shortsHit >= 0 && ![description containsString:@"history*"]) return nil;
     }
 
     return orig;
 }
 %end
 
-// AD-HEURISTIC DRIFT WATCH (FLAG_DEBUG only; compiles to nothing otherwise)
+// AD-HEURISTIC DRIFT WATCH
 //
 // The problem this exists for: a SERVER-side YouTube update cannot break a selector -- the binary
 // is untouched -- but it can rename the EML identifiers we substring-match on, and that failure is
@@ -800,11 +854,11 @@ static void ytlStartPiPNow(void) {
 // other half of drift. Emitted as a periodic summary rather than per-element -- this is a hot path
 // (every feed element) and a line each would drown the log it shares with FLAGREAD.
 //
-// Goes through YTL_NOTE, not YTLDBG, so it lands in YTLFlagDiag.log -- the same file
-// tools/wdadrive.py already pulls, on the same timeline as FLAGREAD/FLAGRISK. Correlating two
-// logs on two clocks is guesswork (ytlPipEvent learned this the hard way).
+// This used to be FLAG_DEBUG-only, which made it useless for the job it exists for: ad-blocking
+// is the headline feature, and a sweep of the SHIPPED build could say nothing at all about it.
+// It is Warn/Debug through YTLLog now, so it ships -- the counters only start moving when
+// someone raises the log level (see isAdElementRenderer for what that costs).
 static void ytlAdHeuristicNote(BOOL structHit, NSInteger stringIdx, NSArray *adStrings) {
-#if defined(YTL_FLAG_DEBUG)
     static NSUInteger total, nStruct, nString, nBoth;
     static uint32_t fired;                       // bit i = adStrings[i] has matched at least once
     if (!structHit && stringIdx < 0) return;     // not an ad: nothing to say
@@ -817,12 +871,26 @@ static void ytlAdHeuristicNote(BOOL structHit, NSInteger stringIdx, NSArray *adS
     NSMutableArray *dead = [NSMutableArray array];
     for (NSUInteger i = 0; i < adStrings.count && i < 32; i++)
         if (!(fired & (1u << i))) [dead addObject:adStrings[i]];
-    YTL_NOTE(@"ADHEUR total=%lu structOnly=%lu stringOnly=%lu both=%lu neverFired=[%@]",
-             (unsigned long)total, (unsigned long)nStruct, (unsigned long)nString,
-             (unsigned long)nBoth, [dead componentsJoinedByString:@","]);
-#else
-    (void)structHit; (void)stringIdx; (void)adStrings;
-#endif
+
+    // structOnly == everything is the shape that actually matters: the identifier list has gone
+    // completely stale and only hasAdLoggingData is still catching ads. Still correct today,
+    // broken the day YouTube stops emitting adLoggingData -- which is the whole point of saying
+    // so NOW rather than after someone reports ads coming back.
+    //
+    // The zeros are printed on purpose, and not only for the reader: a variable referenced ONLY
+    // by a compiled-out log level is set-but-never-used in release, and -Werror fails the build
+    // for it. Every counter a Debug line reads has to appear in a Warn line too, or not exist.
+    if (nString == 0 && nBoth == 0)
+        YTLLogW(YTLCatAds, @"ad heuristic: %lu/%lu matches structural-only "
+                           @"(stringOnly=%lu both=%lu) -- the identifier list is dead weight, "
+                           @"re-derive it [%@]",
+                (unsigned long)nStruct, (unsigned long)total, (unsigned long)nString,
+                (unsigned long)nBoth, [adStrings componentsJoinedByString:@","]);
+    else
+        YTLLogD(YTLCatAds, @"ad heuristic: total=%lu structOnly=%lu stringOnly=%lu both=%lu "
+                           @"neverFired=[%@]",
+                (unsigned long)total, (unsigned long)nStruct, (unsigned long)nString,
+                (unsigned long)nBoth, [dead componentsJoinedByString:@","]);
 }
 
 // Returns YES if an element renderer is an ad (EML-based, YouTube 19+)
@@ -831,11 +899,14 @@ static BOOL isAdElementRenderer(YTIElementRenderer *elementRenderer) {
     BOOL structHit = ([elementRenderer respondsToSelector:@selector(hasCompatibilityOptions)] &&
                       elementRenderer.hasCompatibilityOptions &&
                       elementRenderer.compatibilityOptions.hasAdLoggingData);
-#if !defined(YTL_FLAG_DEBUG)
-    // Release keeps the original short-circuit: the structural answer is authoritative, so don't
-    // pay for a -description scan. Only the drift watch needs both answers for the same element.
-    if (structHit) return YES;
-#endif
+    // The short-circuit is now RUNTIME-gated rather than compile-gated, which is exactly the
+    // trade the logger was built to make possible. The structural answer is authoritative, so a
+    // normal build still returns here without paying for a -description scan on every feed
+    // element. But the drift watch needs BOTH answers for the SAME element -- comparing two
+    // detectors means computing two detectors -- so when someone switches ads logging on for a
+    // sweep, we stop short-circuiting and pay for it, on their say-so, in the build they already
+    // have installed. Costs nothing when logging is off, which is the default.
+    if (structHit && !ytlLogEnabled(YTLLogLevelWarn, YTLCatAds)) return YES;
     NSString *desc = [elementRenderer description];
     NSArray *adStrings = @[@"brand_promo", @"product_carousel", @"product_engagement_panel",
                            @"product_item", @"text_search_ad", @"feed_ad_metadata",
