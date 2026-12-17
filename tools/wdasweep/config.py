@@ -24,3 +24,10 @@ SWEEPF  = "YTLSweep.txt"
 PIPLOG = "YTLitePiPLog.txt"
 
 TEST_VIDEO = os.environ.get("VIDEO", "dQw4w9WgXcQ")
+
+# Create the output directory at import time, exactly as the pre-split module did. This single
+# statement was the one thing the split lost: the AST pass that moved the code carried functions,
+# classes and assignments, and silently skipped a bare expression statement. The check afterwards
+# compared DEFINITIONS and found all 51 byte-identical -- which is why it passed while the harness
+# was broken. Verify the thing you changed, not the thing that is easy to compare.
+os.makedirs(OUT, exist_ok=True)

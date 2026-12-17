@@ -146,6 +146,31 @@ def j_queue(s):
     step(s, "dwell", sleep_(8))
     step(s, "shot", lambda: (s.shot("queue_after_next"), True)[1])
 
+    # Second pass, opened the NORMAL way. open_video() uses libreyt://, which lands on a bare
+    # singleton -- and a singleton is precisely the case where the paddles ARE ours, so that pass
+    # can only ever show the feature working. The reported bug is the other case: tap a feed cell
+    # and YouTube often attaches a mix or autoplay playlist, playlistControlsHidden goes NO, and
+    # the paddles stay native. Driving only the deep link would keep that invisible forever.
+    step(s, "back Home", lambda: reset(s))
+    step(s, "queue one more", lambda: (lambda r: (s.hold(int(r["x"] + r["width"] * 0.5),
+                                                        int(r["y"] + r["height"] * 0.35), 1.0),
+                                                  "held")[1] if r else False)(first_rect(s, CELL)))
+    step(s, "dwell for sheet", sleep_(3))
+    step(s, "tap Play next", lambda: tap_pred(s, "label CONTAINS[c] 'play next'", 6))
+    step(s, "dwell", sleep_(2))
+    step(s, "dismiss leftovers", lambda: s.swipe(200, 700, 200, 870, 0.3) is not None)
+    step(s, "dwell", sleep_(2))
+    step(s, "open a cell by TAPPING it", lambda: (lambda r: (s.tap(int(r["x"] + r["width"] * 0.5),
+                                                                   int(r["y"] + r["height"] * 0.35)),
+                                                             "tapped")[1] if r else False)(first_rect(s, CELL)))
+    step(s, "dwell", sleep_(10))
+    step(s, "shot", lambda: (s.shot("queue_tapped_video"), True)[1])
+    step(s, "tap player (reveal paddles)", lambda: s.tap(200, 180) is not None)
+    step(s, "dwell", sleep_(3))
+    step(s, "press NEXT paddle", lambda: tap_pred(s, "label CONTAINS[c] 'next video' OR label CONTAINS[c] 'next item' OR name CONTAINS[c] 'next'", 6))
+    step(s, "dwell", sleep_(8))
+    step(s, "shot", lambda: (s.shot("queue_after_next_tapped"), True)[1])
+
 def j_settings(s):
     """SETTINGS UI -- noHints, plus the five Settings.x KVC sites that were unguarded
     (_orderedCategories, _touchFeedbackController, _switch, _settingsViewControllerDelegate).

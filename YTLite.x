@@ -1939,9 +1939,24 @@ static __weak id gYTLPanelController;
 // experiment look broken for the most common path.
 static NSMutableArray<NSString *> *gYTLNativeQueuePending;
 
+// The items controller itself, latched at its own construction.
+//
+// Everything below used to walk YTWatchController -> panel -> queueController ->
+// _queueItemsController to find this object. That was the long way round, and every link was a
+// chance to be nil. -appendQueueItem: is just an instance method: there is no permission to
+// obtain, only an instance. So hold the instance.
+static __weak id gYTLQueueItemsController;
+
 // Walk to the live YTQueueItemsController, naming the first link that breaks. Typed through a
 // protocol rather than -performSelector: so ARC does not warn about unknown return ownership.
 static id<YTLNativeQueueChain> ytlNativeQueueItems(NSString **why, id *panelOut) {
+    // Direct hit: skip the chain entirely when we already hold the object.
+    id direct = gYTLQueueItemsController;
+    if (direct && [direct respondsToSelector:@selector(appendQueueItem:)]) {
+        if (panelOut) *panelOut = gYTLPanelController;      // may be nil; only used for the panel refresh
+        *why = nil;
+        return (id<YTLNativeQueueChain>)direct;
+    }
     id panel = gYTLPanelController;
     if (!panel) {
         // Fall back to the old route: a panel can exist before our hook ever saw it set (we
@@ -2100,21 +2115,67 @@ static BOOL ytlQueuePaddlesActive(void) {
     return pvc && [pvc respondsToSelector:@selector(playlistControlsHidden)]
         && [(id<YTLPlayerNav>)pvc playlistControlsHidden];
 }
-// Latch the panel the moment YouTube hands one to the watch controller, and flush anything we
-// queued while there wasn't one. This selector was confirmed on the 21.36.6 binary
-// (`ipsw class-dump --class '^YTWatchController$'`) before it was hooked -- AGENTS.md section 8.
-%hook YTWatchController
-- (void)setPlaylistPanelController:(id)controller {
-    %orig;
-    gYTLPanelController = controller;
-    YTLLogD(YTLCatQueue, @"native-queue: panel latched (%@)", NSStringFromClass([controller class]));
-    if (!controller || gYTLNativeQueuePending.count == 0) return;
-    // Copy and clear FIRST: ytlNativeQueueAppend re-enters this list on failure, and appending
-    // to an array you are iterating is the kind of bug that only shows up on a real device.
+// Latch the panel and flush anything queued before one existed.
+//
+// The first attempt hooked -[YTWatchController setPlaylistPanelController:]. The selector is real
+// -- it is in the 21.36.6 dump -- and the hook never fired once across a whole run that opened and
+// played a video. A declared setter is not a called setter: the owning class almost certainly
+// assigns its _playlistPanelController ivar directly, which no property hook can see. Textbook
+// section 8: static verification proved the hook COULD fire, only the log proved it did not.
+//
+// So latch at construction instead. Both initialisers are hooked because YouTube picks between
+// them, and a panel built through the one we skipped would be invisible to us.
+//
+// This also answers a question the setter never could: if NEITHER init fires while a video plays,
+// then YouTube builds no playlist panel for a singleton at all -- and there is no native queue to
+// append to, rather than one we are failing to reach.
+static void ytlNativeQueueFlush(NSString *trigger) {
+    if (gYTLNativeQueuePending.count == 0) return;
+    // Copy and clear FIRST: ytlNativeQueueAppend puts failures back on this list, and mutating an
+    // array while iterating it is the kind of bug that only shows up on a real device.
     NSArray<NSString *> *pending = [gYTLNativeQueuePending copy];
     [gYTLNativeQueuePending removeAllObjects];
-    YTLLogD(YTLCatQueue, @"native-queue: flushing %lu held video(s)", (unsigned long)pending.count);
+    YTLLogD(YTLCatQueue, @"native-queue: flushing %lu held video(s) (%@)",
+            (unsigned long)pending.count, trigger);
     for (NSString *vid in pending) ytlNativeQueueAppend(vid, NO);
+}
+
+static void ytlLatchPanel(id panel) {
+    gYTLPanelController = panel;
+    YTLLogD(YTLCatQueue, @"native-queue: panel latched (%@)", NSStringFromClass([panel class]));
+    if (panel) ytlNativeQueueFlush(@"panel built");
+}
+
+// Latch the items controller the moment one is built. This is the object -appendQueueItem: lives
+// on, so holding it removes the entire chain from the critical path -- the panel and the watch
+// controller are only needed to REDRAW afterwards, not to append.
+//
+// Both initialisers, because YouTube chooses between them and a queue built through the one we
+// skipped would be invisible. If neither ever fires, YouTube builds no queue for this playback at
+// all, which is a different finding from "we could not reach it".
+%hook YTQueueItemsController
+- (id)initWithQueueItems:(id)items {
+    id s = %orig;
+    if (s) { gYTLQueueItemsController = s; ytlNativeQueueFlush(@"items-controller built"); }
+    return s;
+}
+- (id)initWithQueueItems:(id)items omitUnplayableItems:(BOOL)omit {
+    id s = %orig;
+    if (s) { gYTLQueueItemsController = s; ytlNativeQueueFlush(@"items-controller built"); }
+    return s;
+}
+%end
+
+%hook YTPlaylistPanelController
+- (id)initWithAccountID:(id)accountID parentResponder:(id)responder {
+    id s = %orig;
+    if (s) ytlLatchPanel(s);
+    return s;
+}
+- (id)initWithAccountID:(id)accountID parentResponder:(id)responder queueController:(id)controller {
+    id s = %orig;
+    if (s) ytlLatchPanel(s);
+    return s;
 }
 %end
 
