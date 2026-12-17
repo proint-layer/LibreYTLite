@@ -736,22 +736,72 @@ static void ytlStartPiPNow(void) {
 }
 %end
 
+// AD-HEURISTIC DRIFT WATCH (FLAG_DEBUG only; compiles to nothing otherwise)
+//
+// The problem this exists for: a SERVER-side YouTube update cannot break a selector -- the binary
+// is untouched -- but it can rename the EML identifiers we substring-match on, and that failure is
+// completely silent. An ad we no longer recognise just shows up like content.
+//
+// We cannot log what we failed to identify. But we have TWO independent detectors -- the
+// structural one (compatibilityOptions.hasAdLoggingData) and the identifier list -- and their
+// DISAGREEMENT is the early warning we can actually observe:
+//
+//   struct=1 strings=0   the list is going stale; only the structural path is still catching
+//                        these. Still correct today, broken the day YouTube drops adLoggingData.
+//   struct=0 strings=1   the list is load-bearing and earning its keep.
+//   both                 healthy.
+//
+// Plus: identifiers that NEVER fire across a whole sweep are probably already dead, which is the
+// other half of drift. Emitted as a periodic summary rather than per-element -- this is a hot path
+// (every feed element) and a line each would drown the log it shares with FLAGREAD.
+//
+// Goes through YTL_NOTE, not YTLDBG, so it lands in YTLFlagDiag.log -- the same file
+// tools/wdadrive.py already pulls, on the same timeline as FLAGREAD/FLAGRISK. Correlating two
+// logs on two clocks is guesswork (ytlPipEvent learned this the hard way).
+static void ytlAdHeuristicNote(BOOL structHit, NSInteger stringIdx, NSArray *adStrings) {
+#if defined(YTL_FLAG_DEBUG)
+    static NSUInteger total, nStruct, nString, nBoth;
+    static uint32_t fired;                       // bit i = adStrings[i] has matched at least once
+    if (!structHit && stringIdx < 0) return;     // not an ad: nothing to say
+    total++;
+    if (structHit && stringIdx < 0) nStruct++;
+    else if (!structHit && stringIdx >= 0) nString++;
+    else nBoth++;
+    if (stringIdx >= 0 && stringIdx < 32) fired |= (1u << stringIdx);
+    if (total % 100) return;
+    NSMutableArray *dead = [NSMutableArray array];
+    for (NSUInteger i = 0; i < adStrings.count && i < 32; i++)
+        if (!(fired & (1u << i))) [dead addObject:adStrings[i]];
+    YTL_NOTE(@"ADHEUR total=%lu structOnly=%lu stringOnly=%lu both=%lu neverFired=[%@]",
+             (unsigned long)total, (unsigned long)nStruct, (unsigned long)nString,
+             (unsigned long)nBoth, [dead componentsJoinedByString:@","]);
+#else
+    (void)structHit; (void)stringIdx; (void)adStrings;
+#endif
+}
+
 // Returns YES if an element renderer is an ad (EML-based, YouTube 19+)
 static BOOL isAdElementRenderer(YTIElementRenderer *elementRenderer) {
     if (!elementRenderer) return NO;
-    if ([elementRenderer respondsToSelector:@selector(hasCompatibilityOptions)] &&
-        elementRenderer.hasCompatibilityOptions &&
-        elementRenderer.compatibilityOptions.hasAdLoggingData)
-        return YES;
+    BOOL structHit = ([elementRenderer respondsToSelector:@selector(hasCompatibilityOptions)] &&
+                      elementRenderer.hasCompatibilityOptions &&
+                      elementRenderer.compatibilityOptions.hasAdLoggingData);
+#if !defined(YTL_FLAG_DEBUG)
+    // Release keeps the original short-circuit: the structural answer is authoritative, so don't
+    // pay for a -description scan. Only the drift watch needs both answers for the same element.
+    if (structHit) return YES;
+#endif
     NSString *desc = [elementRenderer description];
     NSArray *adStrings = @[@"brand_promo", @"product_carousel", @"product_engagement_panel",
                            @"product_item", @"text_search_ad", @"feed_ad_metadata",
                            @"statement_banner", @"ad_badge", @"promoted_sparkles_text_search_ad",
                            @"shopping_companion", @"ads_video_bar"];
-    for (NSString *adStr in adStrings) {
-        if ([desc containsString:adStr]) return YES;
+    NSInteger hit = -1;
+    for (NSUInteger i = 0; i < adStrings.count; i++) {
+        if ([desc containsString:adStrings[i]]) { hit = (NSInteger)i; break; }
     }
-    return NO;
+    ytlAdHeuristicNote(structHit, hit, adStrings);
+    return structHit || hit >= 0;
 }
 
 // Filters ad sections and unwanted shelves from a section renderer array (makes a copy, safe for ASDK)
