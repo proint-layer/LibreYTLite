@@ -1162,23 +1162,47 @@ static UIImage *ytlDebugCropLogo(UIImage *img) {
 }
 #endif
 
-// Premium logo
+// Premium logo.
+//
+// AUDIT. This identifies an image by substring-matching its DEBUG DESCRIPTION -- `-[UIImage
+// description]` happens to mention the asset name, so we read it like an API. It is the purest
+// keyhole in the file: a format Apple owes nobody stability on, used as a lookup key.
+//
+// It is also expensive in a way the old shape hid. This is %hook UIImageView -setImage:, which
+// fires for EVERY image view in the entire app -- every feed thumbnail, every avatar, every
+// frame of a scrolling list -- and the old code built an NSBundle from a path string on each of
+// those calls before deciding it had nothing to do. The bundle is now built once.
+//
+// Left in place rather than deleted because I cannot prove it never fires: the note below says
+// the HOME wordmark moved to YTHeaderLogoControllerImpl and this classic path is dead there, but
+// other surfaces (settings, about) may still set a plain youtube_logo image view. So it logs
+// instead. If a device session never prints "premium logo: swapped", it is dead and can go --
+// and that is a fact to collect, not to assume in either direction.
+static NSBundle *ytlInnertubeResourcesBundle(void) {
+    static NSBundle *bundle;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *path = [[[NSBundle mainBundle] resourcePath]
+            stringByAppendingPathComponent:@"Frameworks/Module_Framework.framework/Innertube_Resources.bundle"];
+        bundle = [NSBundle bundleWithPath:path];
+    });
+    return bundle;
+}
+
 %hook UIImageView
 - (void)setImage:(UIImage *)image {
-    if (!ytlBool(@"premiumYTLogo")) return %orig;
+    if (!image || !ytlBool(@"premiumYTLogo")) return %orig;
 
-    NSString *resourcesPath = [[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:@"Frameworks/Module_Framework.framework/Innertube_Resources.bundle"];
-    NSBundle *frameworkBundle = [NSBundle bundleWithPath:resourcesPath];
+    NSString *desc = [image description];
+    NSString *swap = nil;
+    if ([desc containsString:@"Resources: youtube_logo)"])           swap = @"youtube_premium_logo";
+    else if ([desc containsString:@"Resources: youtube_logo_dark)"]) swap = @"youtube_premium_logo_white";
+    if (!swap) return %orig;
 
-    if ([[image description] containsString:@"Resources: youtube_logo)"]) {
-        image = [UIImage imageNamed:@"youtube_premium_logo" inBundle:frameworkBundle compatibleWithTraitCollection:nil];
-    }
-
-    else if ([[image description] containsString:@"Resources: youtube_logo_dark)"]) {
-        image = [UIImage imageNamed:@"youtube_premium_logo_white" inBundle:frameworkBundle compatibleWithTraitCollection:nil];
-    }
-
-    %orig(image);
+    UIImage *premium = [UIImage imageNamed:swap inBundle:ytlInnertubeResourcesBundle()
+                     compatibleWithTraitCollection:nil];
+    YTLLogI(YTLCatCore, @"premium logo: swapped -> %@ (%@)", swap, premium ? @"found" : @"MISSING from the bundle");
+    %orig(premium ?: image);
 }
 %end
 
