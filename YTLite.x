@@ -2410,14 +2410,40 @@ static void ytlLatchPanel(id panel) {
             upd ? NSStringFromClass([upd class]) : @"nil",
             wnr ? NSStringFromClass([wnr class]) : @"nil",
             resp ? NSStringFromClass([resp class]) : @"nil");
+    // The condition here was backwards on the first try: it only wired when `upd` was nil, and
+    // `upd` is never nil -- a real YTWatchNextResponseViewController arrives every time. The
+    // delegate is not MISSING, it simply never reaches the panel controller. The watch controller
+    // is handed a presenter and keeps it; nothing propagates it down unless there is a playlist.
+    //
+    // So the test is on the PANEL's pointer, not on the argument.
     id panel = gYTLPanelController;
-    if (!panel || upd) return;
-    id presenter = gYTLWatchNextVC ?: upd;
+    if (!panel) return;
+    id<YTLNativeQueueChain> pc = (id<YTLNativeQueueChain>)panel;
+    id existing = [pc respondsToSelector:@selector(playlistPanelUpdateDelegate)]
+                ? [pc playlistPanelUpdateDelegate] : nil;
+    if (existing) {
+        YTLLogD(YTLCatQueue, @"native-queue: panel already has a delegate (%@)", NSStringFromClass([existing class]));
+        return;
+    }
+    id presenter = upd ?: gYTLWatchNextVC;
     if (!presenter) { YTLLogW(YTLCatQueue, @"native-queue: no presenter to wire"); return; }
     @try {
         [panel setValue:presenter forKey:@"playlistPanelUpdateDelegate"];
         YTLLogW(YTLCatQueue, @"native-queue: wired %@ as the panel update delegate",
                 NSStringFromClass([presenter class]));
+        // Now push, so something actually happens rather than waiting for a refresh that the
+        // presentation side has no reason to perform on its own.
+        if ([presenter respondsToSelector:@selector(updatePlaylistPanelContents:)]) {
+            @try {
+                [(id<YTLNativeQueueChain>)presenter updatePlaylistPanelContents:
+                    [pc respondsToSelector:@selector(playlistPanelRenderer)] ? [pc playlistPanelRenderer] : nil];
+                YTLLogW(YTLCatQueue, @"native-queue: pushed panel contents after wiring");
+            } @catch (NSException *e) {
+                YTLLogE(YTLCatQueue, @"native-queue: push after wiring threw %@ -- %@", e.name, e.reason);
+            }
+        }
+        if ([panel respondsToSelector:@selector(refreshPlaylistCollectionViewController)])
+            [pc refreshPlaylistCollectionViewController];
     } @catch (NSException *e) {
         YTLLogE(YTLCatQueue, @"native-queue: could not wire the update delegate -- %@", e.reason);
     }
