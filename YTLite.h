@@ -147,6 +147,12 @@ static inline NSInteger ytlIntTraced(NSString *key) {
 @interface MLFormat : NSObject
 @property (nonatomic, assign, readonly) NSString *qualityLabel;
 @property (nonatomic, assign, readonly) int singleDimensionResolution;
+// Structural fields, added for the quality picker. PoomSmart's header stops at qualityLabel, so
+// the only way to compare two formats used to be to parse that label back into a number. These
+// are the values the label is rendered FROM -- ask for the value, don't parse the rendering.
+@property (readonly, nonatomic) int height;
+@property (readonly, nonatomic) int width;
+@property (readonly, nonatomic) int itag;
 @end
 
 @interface YTSingleVideoTime : NSObject
