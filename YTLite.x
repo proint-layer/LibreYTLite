@@ -1920,7 +1920,7 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 - (id)objectAtIndexedSubscript:(NSUInteger)idx;
 - (id)videoRenderer;
 - (id)watchNextResponse;
-- (void)updateWithWatchNextResponse:(id)response;
+- (id)playlistEngagementPanelSupportedRenderers;
 - (NSUInteger)videoIndex;
 - (BOOL)isEndOfPlaylist;
 - (BOOL)playlistEngagementPanelVisible;
@@ -1938,6 +1938,13 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 @end
 
 @interface YTIWatchNextResponse : NSObject
+@end
+
+@interface YTIEngagementPanelSupportedRenderers : NSObject
+@end
+
+@interface YTPlaylistPanelController : NSObject
++ (id)playlistEngagementPanelSupportedRenderersWithWatchNextResponse:(id)response;
 @end
 
 @interface YTIPlaylistPanelRenderer : NSObject
@@ -2040,27 +2047,46 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
                ? [(id<YTLNativeQueueChain>)panel shouldShowPlaylist] : NO;
     if (shows) return;
 
-    // watchNextResponse is the last nil the device reports, and it is readonly -- the only way in
-    // is -updateWithWatchNextResponse:, which is also how YouTube itself populates this panel.
+    // THE GATE, read out of -[YTPlaylistPanelController shouldShowPlaylist] itself:
     //
-    // Try an EMPTY response first, deliberately. A full one nests
-    // contents -> singleColumnWatchNextResults -> playlist -> playlistPanelRenderer, and building
-    // all of that to discover the check was only `!= nil` would be a lot of speculative protobuf.
-    // If empty is enough, we know the shape of the gate before paying for the depth; if it is
-    // not, we have learned that the contents are actually read and can build downward with
-    // reason. It goes BEFORE the renderer is installed because this call repopulates the panel
-    // from the response and would otherwise wipe what we just set.
+    //     ldr  x8, [x19, 0xa0]     ; _playlistEngagementPanelSupportedRenderers
+    //     cmp  x8, 0
+    //     cset w9, ne
+    //     and  w22, w9, w10
+    //     cbz  x8, <end>           ; nil -> skip the other branch entirely, w20 stays 0
+    //     ...
+    //     orr  w8, w22, w20        ; return (w22 || w20)
+    //
+    // Nil that ivar and BOTH terms are zero, so the method returns NO no matter what else is
+    // true. Offset 0xa0 is 160, which lands on _playlistEngagementPanelSupportedRenderers in the
+    // ivar layout (152 is _watchNextResponse, 168 is _delegate).
+    //
+    // So watchNextResponse was only ever an INDIRECT input -- it is what
+    // +playlistEngagementPanelSupportedRenderersWithWatchNextResponse: consumes to produce this
+    // ivar. Three device rounds had been testing inputs that the function never reads directly;
+    // ten minutes of disassembly named the one it does. Static analysis first, next time.
+    //
+    // Use the class factory where it will answer, since that is the path YouTube itself takes,
+    // and fall back to an empty message -- the check is a nil test, not an inspection.
     id<YTLNativeQueueChain> pc = (id<YTLNativeQueueChain>)panel;
-    if ([pc respondsToSelector:@selector(watchNextResponse)] && ![pc watchNextResponse]
-        && [panel respondsToSelector:@selector(updateWithWatchNextResponse:)]) {
-        id empty = [[%c(YTIWatchNextResponse) alloc] init];
-        if (empty) {
-            [(id<YTLNativeQueueChain>)panel updateWithWatchNextResponse:empty];
-            BOOL afterUpdate = [pc shouldShowPlaylist];
-            YTLLogW(YTLCatQueue, @"native-queue: fed an empty watchNext -> stored=%@ shouldShow %d -> %d",
-                    [pc watchNextResponse] ? @"yes" : @"still nil", shows, afterUpdate);
-            shows = afterUpdate;
-            if (shows) return;
+    if (![pc respondsToSelector:@selector(playlistEngagementPanelSupportedRenderers)]
+        || ![pc playlistEngagementPanelSupportedRenderers]) {
+        id renderers = nil;
+        id cls = (id)%c(YTPlaylistPanelController);
+        if ([cls respondsToSelector:@selector(playlistEngagementPanelSupportedRenderersWithWatchNextResponse:)]) {
+            id wn = [[%c(YTIWatchNextResponse) alloc] init];
+            renderers = [cls playlistEngagementPanelSupportedRenderersWithWatchNextResponse:wn];
+        }
+        if (!renderers) renderers = [[%c(YTIEngagementPanelSupportedRenderers) alloc] init];
+        if (renderers) {
+            // KVC with no setter falls through to the _-prefixed ivar, which is what we want:
+            // the property is readonly and there is no other way in.
+            @try { [panel setValue:renderers forKey:@"playlistEngagementPanelSupportedRenderers"]; }
+            @catch (__unused NSException *e) {}
+            BOOL afterGate = [pc shouldShowPlaylist];
+            YTLLogW(YTLCatQueue, @"native-queue: set engagement renderers (%@) -> shouldShow %d -> %d",
+                    NSStringFromClass([renderers class]), shows, afterGate);
+            shows = afterGate;
         }
     }
 
