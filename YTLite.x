@@ -2050,48 +2050,9 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
                ? [(id<YTLNativeQueueChain>)panel shouldShowPlaylist] : NO;
     if (shows) return;
 
-    // THE GATE, read out of -[YTPlaylistPanelController shouldShowPlaylist] itself:
-    //
-    //     ldr  x8, [x19, 0xa0]     ; _playlistEngagementPanelSupportedRenderers
-    //     cmp  x8, 0
-    //     cset w9, ne
-    //     and  w22, w9, w10
-    //     cbz  x8, <end>           ; nil -> skip the other branch entirely, w20 stays 0
-    //     ...
-    //     orr  w8, w22, w20        ; return (w22 || w20)
-    //
-    // Nil that ivar and BOTH terms are zero, so the method returns NO no matter what else is
-    // true. Offset 0xa0 is 160, which lands on _playlistEngagementPanelSupportedRenderers in the
-    // ivar layout (152 is _watchNextResponse, 168 is _delegate).
-    //
-    // So watchNextResponse was only ever an INDIRECT input -- it is what
-    // +playlistEngagementPanelSupportedRenderersWithWatchNextResponse: consumes to produce this
-    // ivar. Three device rounds had been testing inputs that the function never reads directly;
-    // ten minutes of disassembly named the one it does. Static analysis first, next time.
-    //
-    // Use the class factory where it will answer, since that is the path YouTube itself takes,
-    // and fall back to an empty message -- the check is a nil test, not an inspection.
-    id<YTLNativeQueueChain> pc = (id<YTLNativeQueueChain>)panel;
-    if (![pc respondsToSelector:@selector(playlistEngagementPanelSupportedRenderers)]
-        || ![pc playlistEngagementPanelSupportedRenderers]) {
-        id renderers = nil;
-        id cls = (id)%c(YTPlaylistPanelController);
-        if ([cls respondsToSelector:@selector(playlistEngagementPanelSupportedRenderersWithWatchNextResponse:)]) {
-            id wn = [[%c(YTIWatchNextResponse) alloc] init];
-            renderers = [cls playlistEngagementPanelSupportedRenderersWithWatchNextResponse:wn];
-        }
-        if (!renderers) renderers = [[%c(YTIEngagementPanelSupportedRenderers) alloc] init];
-        if (renderers) {
-            // KVC with no setter falls through to the _-prefixed ivar, which is what we want:
-            // the property is readonly and there is no other way in.
-            @try { [panel setValue:renderers forKey:@"playlistEngagementPanelSupportedRenderers"]; }
-            @catch (__unused NSException *e) {}
-            BOOL afterGate = [pc shouldShowPlaylist];
-            YTLLogW(YTLCatQueue, @"native-queue: set engagement renderers (%@) -> shouldShow %d -> %d",
-                    NSStringFromClass([renderers class]), shows, afterGate);
-            shows = afterGate;
-        }
-    }
+    // (The gate ivar write that used to be here is gone with the forcing hook above -- same
+    // reason: it opened the door to a room that was never built. re/QUEUE_PANEL_RE.md has the
+    // disassembly that found it, which is still worth keeping even though the fix is not.)
 
     // THE PANEL HAS NO RENDERER TO DRAW.
     //
@@ -2136,32 +2097,10 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
         }
     }
 
-    // Gate open and the queue full, and the panel still does not draw -- because
-    // -shouldShowPlaylist is a question the PRESENTATION layer asks, and by the time we answer
-    // differently nobody is asking again. The push channel is
-    // -[YTPlaylistPanelUpdateDelegate updatePlaylistPanelContents:], implemented by
-    // YTWatchNextResponseViewController (the thing that owns `id.watch_next.view`).
-    //
-    // The open question is whether that delegate is even wired for a singleton: with no server
-    // playlist, YouTube has no reason to connect the panel to the watch-next view controller. If
-    // it is nil, the panel is not hidden so much as never built, and the presentation side has to
-    // be constructed too -- a much bigger job than flipping a flag. So report which it is before
-    // building anything. See re/QUEUE_PANEL_RE.md.
-    if (shows) {
-        id upd = [pc respondsToSelector:@selector(playlistPanelUpdateDelegate)]
-               ? [pc playlistPanelUpdateDelegate] : nil;
-        YTLLogW(YTLCatQueue, @"native-queue: gate is open; updateDelegate=%@",
-                upd ? NSStringFromClass([upd class]) : @"NIL (panel was never wired for this video)");
-        if ([upd respondsToSelector:@selector(updatePlaylistPanelContents:)]) {
-            @try {
-                [(id<YTLNativeQueueChain>)upd updatePlaylistPanelContents:
-                    [pc respondsToSelector:@selector(playlistPanelRenderer)] ? [pc playlistPanelRenderer] : nil];
-                YTLLogW(YTLCatQueue, @"native-queue: pushed contents to %@", NSStringFromClass([upd class]));
-            } @catch (NSException *e) {
-                YTLLogE(YTLCatQueue, @"native-queue: updatePlaylistPanelContents: threw %@ -- %@", e.name, e.reason);
-            }
-        }
-    }
+    // (The delegate probe that used to sit here is gone: the question it asked is answered.
+    // The panel controller DOES get a YTWatchNextResponseViewController as its update delegate,
+    // just later than our append -- two earlier readings of "NIL" were both taken too early.
+    // The missing piece was never the delegate; it is the collection view controller behind it.)
 
     // Whatever the state ended up, say which input is still wrong.
     if (!shows && panel) {
@@ -2365,25 +2304,14 @@ static void ytlLatchPanel(id panel) {
 // Both initialisers, because YouTube chooses between them and a queue built through the one we
 // skipped would be invisible. If neither ever fires, YouTube builds no queue for this playback at
 // all, which is a different finding from "we could not reach it".
-// We are a TWEAK, not a client of this API. For a while I was trying to satisfy YouTube's
-// data model -- forge a watchNext response, construct the objects it would have produced -- when
-// the whole point of a hook is that we can answer a question differently without conforming to
-// anything. %orig is for when we want YouTube's WORK; it is not required to disagree with its
-// VERDICT.
+// NOTE: there was a %hook here forcing -[YTPlaylistPanelController shouldShowPlaylist] to YES.
+// It worked, and it was a mistake. Forcing it made `playlist_fab_view` ("Show Playlist Videos")
+// appear on the watch page -- and tapping it did nothing, because the gate only decides whether
+// to OFFER the panel; the collection view controller behind it is still never built for a video
+// with no server playlist. A button that does nothing is worse than no button, so it is gone.
 //
-// So: say YES to the gate directly, instead of reverse-engineering an ivar that makes it say YES.
-// Same effect, no private state written, and it survives the ivar moving.
-%hook YTPlaylistPanelController
-- (BOOL)shouldShowPlaylist {
-    if (ytlBool(@"nativeQueue") && gYTLQueueItemsController
-        && [gYTLQueueItemsController respondsToSelector:@selector(count)]
-        && [(id<YTLNativeQueueChain>)gYTLQueueItemsController count] > 1) {
-        YTLLogD(YTLCatQueue, @"native-queue: forcing shouldShowPlaylist YES (orig=%d)", %orig);
-        return YES;
-    }
-    return %orig;
-}
-%end
+// Keep the lesson, not the code: flipping a decision is cheap and safe only when you also own
+// what happens next. Here we owned the question and not the answer.
 
 // The presenter. Latched so there is something real to wire in when YouTube leaves the link nil.
 %hook YTWatchNextResponseViewController

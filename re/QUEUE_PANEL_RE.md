@@ -141,7 +141,27 @@ time we answer differently, nobody is asking again. The push channel is
 `-[YTPlaylistPanelUpdateDelegate updatePlaylistPanelContents:]`, implemented by
 `YTWatchNextResponseViewController`.
 
-**Established on device:** `playlistPanelUpdateDelegate` is **nil**.
+**Established on device, in three readings that each corrected the last:**
+
+1. `playlistPanelUpdateDelegate` read as nil at append time → "never wired". **Wrong.**
+2. At watch setup, the delegate arrivesnon-nil: `updateDelegate=YTWatchNextResponseViewController`.
+   The watch controller always gets a real presenter. What was nil was the *panel's* pointer, and
+   only because we looked before it was set.
+3. By the next watch setup the panel has it too: `panel already has a delegate
+   (YTWatchNextResponseViewController)`. **Everything is wired. The delegate was never the gap.**
+
+Two of those three "findings" were timing artifacts — state read before it was assigned. In a
+layered construction sequence, *when* you read is part of *what* you read.
+
+**And forcing the gate is a trap.** `%hook shouldShowPlaylist { return YES; }` works, and makes
+`playlist_fab_view` ("Show Playlist Videos") appear on the watch page. Tapping it does nothing:
+the gate only decides whether to OFFER the panel, and the collection view controller behind it is
+still never built. A dead button is worse than no button, so the forcing hook was removed.
+
+Flipping a decision is cheap and safe only when you also own what happens next. Here we owned the
+question and not the answer.
+
+**Superseded:** the note below said the delegate is nil.
 
 ```
 native-queue: gate is open; updateDelegate=NIL (panel was never wired for this video)
