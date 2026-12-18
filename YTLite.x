@@ -2199,9 +2199,11 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
             YTLLogE(YTLCatQueue, @"native-queue: updatePlaylistPanelContents: threw %@ -- %@", e.name, e.reason);
         }
     } else {
-        YTLLogW(YTLCatQueue, @"native-queue: nothing pushed -- delegate=%@ contents=%@",
+        YTLLogW(YTLCatQueue, @"native-queue: nothing pushed -- delegate=%@ contents=%@ "
+                             @"(queue=%lu, panel=%@) -- too early, or nothing to send",
                 upd ? NSStringFromClass([upd class]) : @"nil",
-                contents ? NSStringFromClass([contents class]) : @"nil");
+                contents ? NSStringFromClass([contents class]) : @"nil",
+                (unsigned long)after, NSStringFromClass([panel class]));
     }
 
     if ([panel respondsToSelector:@selector(refreshPlaylistCollectionViewController)])
@@ -2454,7 +2456,14 @@ static void ytlLatchPanel(id panel) {
     id existing = [pc respondsToSelector:@selector(playlistPanelUpdateDelegate)]
                 ? [pc playlistPanelUpdateDelegate] : nil;
     if (existing) {
+        // THIS is the moment everything is ready, and we were walking away from it.
+        //
+        // The push ran at flush time and reported delegate=nil, because the delegate arrives
+        // about a second later -- the log shows the flush at .380, the watch-next VC latched at
+        // .448, and the delegate present at +1.3s. Every earlier attempt pushed before the thing
+        // it was pushing to existed. So push HERE, where we have just confirmed a delegate.
         YTLLogD(YTLCatQueue, @"native-queue: panel already has a delegate (%@)", NSStringFromClass([existing class]));
+        ytlNativeQueueEnsurePanelVisible();
         return;
     }
     id presenter = upd ?: gYTLWatchNextVC;
