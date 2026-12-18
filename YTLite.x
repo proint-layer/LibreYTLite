@@ -2840,22 +2840,33 @@ void autoSkipShorts(YTPlayerViewController *self, YTSingleVideoController *video
         }
 
         if (!exactMatch) {
+            // AUDIT: this used to split every format's qualityLabel on "p" to recover a number,
+            // and re-split the target label once per iteration. MLFormat carries `height` as an
+            // int -- the value the label is *rendered from*. Parsing the rendering to recover the
+            // value is the keyhole habit; ask for the value.
+            //
+            // It also fixes two real defects. The old loop skipped any format whose label did not
+            // split into exactly two pieces, so anything YouTube labels differently (a localised
+            // string, "Auto", a bare "1080") silently dropped out of the candidate set. And
+            // labs() on NSInteger is the wrong width -- it takes long, which is fine on arm64 but
+            // is the sort of thing that is only accidentally correct.
+            NSInteger targetHeight = [qualityLabel integerValue];   // "1080p60" -> 1080
             NSInteger bestQualityDifference = NSIntegerMax;
 
             for (MLFormat *format in self.activeVideo.selectableVideoFormats) {
-                NSArray *formatСomponents = [format.qualityLabel componentsSeparatedByString:@"p"];
-                NSArray *targetComponents = [qualityLabel componentsSeparatedByString:@"p"];
-                if (formatСomponents.count == 2) {
-                    NSInteger formatQuality = [formatСomponents.firstObject integerValue];
-                    NSInteger targetQuality = [targetComponents.firstObject integerValue];
-                    NSInteger difference = labs(formatQuality - targetQuality);
-                    if (difference < bestQualityDifference) {
-                        bestQualityDifference = difference;
-                        closestQualityLabel = format.qualityLabel;
-                    }
+                NSInteger formatHeight = [format respondsToSelector:@selector(height)]
+                                       ? (NSInteger)format.height
+                                       : [format.qualityLabel integerValue];   // belt: pre-21.x
+                if (formatHeight <= 0) continue;
+                NSInteger difference = ABS(formatHeight - targetHeight);
+                if (difference < bestQualityDifference) {
+                    bestQualityDifference = difference;
+                    closestQualityLabel = format.qualityLabel;
                 }
             }
 
+            YTLLogD(YTLCatPlayer, @"quality: wanted %@ (%ld) -> closest %@",
+                    qualityLabel, (long)targetHeight, closestQualityLabel);
             qualityLabel = closestQualityLabel;
         }
     }
