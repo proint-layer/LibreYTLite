@@ -5196,6 +5196,14 @@ static NSURL *ytlStrippedShareURL(NSURL *url) {
 // Gated string scrubber for the clipboard path. Touches only youtube links that
 // carry an "si" param; handles it as first-and-only, first-of-many, or a later
 // param so no stray "?"/"&" is left behind.
+// AUDIT (privacy, not complexity): the pasteboard hooks used to log the full value they were
+// handed. That is EVERY clipboard write in the app, not just the share links we care about --
+// comment drafts, search text, whatever the user copies -- written to a file we later pull off
+// the device. Instrumented builds only, but we already learned this lesson the expensive way
+// when a sweep screenshotted a private conversation: collect the SHAPE, not the content.
+//
+// The one line that still prints a value is here, where we have established the string is a
+// YouTube link carrying an si= token, and it prints only what changed.
 static NSString *ytlStringStripSi(NSString *s) {
     if (!ytlBool(@"noShareChunk") || s.length == 0) return s;
     if ([s rangeOfString:@"si=" options:NSCaseInsensitiveSearch].location == NSNotFound) return s;
@@ -5208,6 +5216,9 @@ static NSString *ytlStringStripSi(NSString *s) {
     NSMutableString *m = [s mutableCopy];
     [reLead replaceMatchesInString:m options:0 range:NSMakeRange(0, m.length) withTemplate:@"?"];  // "?si=x&rest" -> "?rest"
     [reAny  replaceMatchesInString:m options:0 range:NSMakeRange(0, m.length) withTemplate:@""];    // "?si=x" / "&si=x" -> ""
+    if (m.length != s.length)
+        YTLLogI(YTLCatShare, @"stripped si= from a youtube link (%lu -> %lu chars)",
+                (unsigned long)s.length, (unsigned long)m.length);
     return [m copy];
 }
 
@@ -5260,29 +5271,29 @@ static NSArray *ytlCleanPasteboardItems(NSArray<NSDictionary<NSString *, id> *> 
 
 %hook _UIConcretePasteboard
 - (void)setString:(NSString *)string {
-    YTLDBG(@"PB setString: %@", string);
+    YTLDBG(@"PB setString: %lu chars", (unsigned long)string.length);
     %orig(ytlStringStripSi(string));
 }
 - (void)setObjects:(NSArray *)objects {
-    YTLDBG(@"PB setObjects: %@", objects);
+    YTLDBG(@"PB setObjects: %lu item(s)", (unsigned long)objects.count);
     if (!ytlBool(@"noShareChunk") || objects.count == 0) return %orig;
     NSMutableArray *out = [NSMutableArray arrayWithCapacity:objects.count];
     for (id o in objects) [out addObject:ytlCleanPasteboardValue(o)];
     %orig(out);
 }
 - (void)setStrings:(NSArray<NSString *> *)strings {
-    YTLDBG(@"PB setStrings: %@", strings);
+    YTLDBG(@"PB setStrings: %lu item(s)", (unsigned long)strings.count);
     if (!ytlBool(@"noShareChunk") || strings.count == 0) return %orig;
     NSMutableArray *out = [NSMutableArray arrayWithCapacity:strings.count];
     for (NSString *s in strings) [out addObject:ytlStringStripSi(s)];
     %orig(out);
 }
 - (void)setURL:(NSURL *)url {
-    YTLDBG(@"PB setURL: %@", url);
+    YTLDBG(@"PB setURL: %@", url.host);          // host only -- the path can carry anything
     %orig((NSURL *)ytlCleanPasteboardValue(url));
 }
 - (void)setURLs:(NSArray<NSURL *> *)urls {
-    YTLDBG(@"PB setURLs: %@", urls);
+    YTLDBG(@"PB setURLs: %lu item(s)", (unsigned long)urls.count);
     if (!ytlBool(@"noShareChunk") || urls.count == 0) return %orig;
     NSMutableArray *out = [NSMutableArray arrayWithCapacity:urls.count];
     for (NSURL *u in urls) [out addObject:ytlCleanPasteboardValue(u)];
