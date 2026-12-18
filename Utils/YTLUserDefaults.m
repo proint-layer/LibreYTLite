@@ -38,6 +38,10 @@ static NSString *const kDefaultsSuiteName = @"com.dvntm.ytlite";
         // Spike: route queue adds to YouTube's OWN queue as well as ours. Off until the
         // on-device log says the native append is accepted -- see ytlNativeQueueAppend.
         @"nativeQueue": @NO,
+        // AUDIT 6: take over YouTube's own queue rows (keep its label/icon/position, swap the
+        // handler) instead of hiding them and rebuilding ours. Off until a device run shows the
+        // trackingParams join matching -- if it misses, YouTube's upsell rows are simply there.
+        @"adoptNativeQueueRows": @NO,
         // 0=off 1=error 2=warn 3=info 4=debug 5=trace. The macro -- not a literal -- because
         // ytlLogRefreshSettings() falls back to the same one when the key is missing, and the two
         // disagreeing is how a debug build ends up compiling every log level in and then saying

@@ -68,6 +68,8 @@
 "ExportPipLog" = "Export PiP log";
 "ClearPipLog" = "Clear PiP log";
 "PipLogEmpty" = "PiP log is empty";
+"AdoptNativeQueueRows" = "Use YouTube's own queue rows (experimental)";
+"AdoptNativeQueueRowsDesc" = "Keep YouTube's \"Play next / Play last in queue\" rows exactly where they are and make them use our queue, instead of hiding them and adding our own. Experimental: if it misses, YouTube's upsell rows come back.";
 "NativeQueue" = "Use YouTube's own queue (experimental)";
 "NativeQueueDesc" = "Also add queued videos to YouTube's real queue, so they show in the native Up next panel. Experimental: our own queue keeps working either way. Turn on Log level (WRN) and Export the log to see whether YouTube accepted them.";
 "LogLevel" = "Log level";

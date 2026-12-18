@@ -350,6 +350,11 @@ static inline NSInteger ytlIntTraced(NSString *key) {
 + (instancetype)actionWithTitle:(NSString *)title iconImage:(UIImage *)image style:(NSInteger)style handler:(void (^)(void))handler;
 + (instancetype)actionWithTitle:(NSString *)title iconImage:(UIImage *)image secondaryIconImage:(UIImage *)secondaryIconImage accessibilityIdentifier:(NSString *)identifier handler:(void (^)(void))handler;
 + (instancetype)actionWithTitle:(NSString *)title titleColor:(UIColor *)titleColor iconImage:(UIImage *)image iconColor:(UIColor *)iconColor disableAutomaticButtonColor:(BOOL)autoColor accessibilityIdentifier:(NSString *)identifier handler:(void (^)(void))handler;
+// Readwrite on the real class. This is what lets us adopt YouTube's own queue rows rather than
+// hide them and rebuild our own -- see AUDIT 6 in YTLite.x. trackingParams is the join between a
+// renderer and the action built from it.
+@property (copy, nonatomic) id handler;
+@property (retain, nonatomic) NSData *trackingParams;
 @end
 
 @interface YTDefaultSheetController : NSObject
