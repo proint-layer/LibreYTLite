@@ -227,6 +227,7 @@ static NSString *GetCacheSize() {
                 [self switchWithTitle:@"QueuePaddles" key:@"queuePaddles"],
                 [self switchWithTitle:@"ReplaceNativeQueue" key:@"replaceNativeQueue"],
                 [self switchWithTitle:@"NativeQueue" key:@"nativeQueue"],
+                [self switchWithTitle:@"AdoptNativeQueueRows" key:@"adoptNativeQueueRows"],
                 [self switchWithTitle:@"PortraitFullscreen" key:@"portraitFullscreen"],
                 [self switchWithTitle:@"NoFeedRotation" key:@"noFeedRotation"],
                 [self switchWithTitle:@"CopyWithTimestamp" key:@"copyWithTimestamp"],

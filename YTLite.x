@@ -3181,6 +3181,9 @@ static UIImage *ytlQueueRowIcon(NSArray<NSNumber *> *preferredTypes, NSArray<NSS
 
 static BOOL ytlSuppressNativeQueueRow(id renderer) {
     if (!ytlBool(@"enableQueue") || !ytlBool(@"replaceNativeQueue")) return NO;
+    // adoptNativeQueueRows keeps YouTube's own rows and swaps their handlers instead of hiding
+    // them, so suppressing would delete the very rows that path adopts.
+    if (ytlBool(@"adoptNativeQueueRows")) return NO;
     if (!ytlIsNativeQueueRow(renderer)) return NO;
     ytlCacheNativeQueueIcon(renderer);   // steal the icon on the way past
     // Log the KILL, not just the candidates. A suppressed row leaves no trace of its own -- the
@@ -3634,11 +3637,84 @@ static NSString *ytlVideoIDFromMenuEntry(id entry) {
     return nil;
 }
 
+// AUDIT 6: adopt YouTube's own queue rows instead of rebuilding them.
+//
+// The existing path hides the native "Play next / Play last in queue" rows, then works out which
+// slot they vacated so ours can take it. Working out that slot takes ~45 lines: record every
+// conditional renderer's visibility during %orig, replay YouTube's own filtering against the
+// renderer array, and guard against the replay desyncing. On top of that we steal the rows'
+// UIImages on the way past, because YTImageNamed could not resolve the asset names.
+//
+// All of that exists to reproduce a row YouTube is already drawing correctly. The row is only
+// useless because its HANDLER runs an upsell -- and YTActionSheetAction.handler is readwrite.
+// So keep the row and change what it does: native label, native icon, native position, and none
+// of the machinery above.
+//
+// The join is trackingParams, which both the renderer and the action carry. That is an exact
+// correspondence, not an inferred one -- no index arithmetic, nothing to desync.
+//
+// DEFAULT OFF. This replaces a path verified on device with one that is not, and the failure
+// mode is user-visible: if the swap misses, YouTube's upsell rows are simply there. Prove it with
+// the log line below before trusting it; `adoptNativeQueueRows` off keeps the old behaviour
+// exactly.
+static NSArray<NSData *> *ytlNativeQueueTrackingParams(id renderers) {
+    if (![renderers isKindOfClass:[NSArray class]]) return nil;
+    NSMutableArray<NSData *> *out = [NSMutableArray array];
+    for (id wrapper in renderers) {
+        id item = ytlUnwrapMenuItem(wrapper, NULL);
+        if (!item || !ytlIsNativeQueueRow(item)) continue;
+        id tp = ytlSafeValueForKey(item, @"trackingParams", @"adoptNativeQueueRows", YTL_SITE);
+        if ([tp isKindOfClass:[NSData class]] && [(NSData *)tp length]) [out addObject:tp];
+    }
+    return out.count ? out : nil;
+}
+
+static id ytlAdoptNativeQueueRows(id actions, id renderers, NSString *videoID, id responder) {
+    NSArray<NSData *> *wanted = ytlNativeQueueTrackingParams(renderers);
+    if (!wanted || ![actions isKindOfClass:[NSArray class]]) return nil;
+
+    YTLQueueManager *q = [YTLQueueManager shared];
+    NSUInteger swapped = 0;
+    for (id action in actions) {
+        if (![action respondsToSelector:@selector(trackingParams)]) continue;
+        id tp = ytlSafeValueForKey(action, @"trackingParams", @"adoptNativeQueueRows", YTL_SITE);
+        if (![tp isKindOfClass:[NSData class]] || ![wanted containsObject:tp]) continue;
+        if (![action respondsToSelector:@selector(setHandler:)]) continue;
+        // Which verb this row is does not need decoding: YouTube's own label already says, and we
+        // are not changing the label. Enqueue-at-end is the safe reading of either, and
+        // -enqueueNext: on an already-queued video promotes rather than duplicating.
+        [(YTActionSheetAction *)action setHandler:^{
+            [q enqueue:videoID];
+            ytlNativeQueueAppend(videoID, NO);
+            if (ytlVideoIsActive()) gYTLQueueEngaged = YES;
+            NSString *msg = [NSString stringWithFormat:@"%@ (%lu)", LOC(@"QueuedPlayNext"), (unsigned long)q.count];
+            [[%c(YTToastResponderEvent) eventWithMessage:msg infoType:0 duration:0.8
+                                          firstResponder:responder ?: [%c(YTUIUtils) topViewControllerForPresenting]] send];
+        }];
+        swapped++;
+    }
+    if (!swapped) {
+        YTLLogW(YTLCatMenu, @"adopt: %lu native queue row(s) in the renderers but 0 actions matched "
+                            @"by trackingParams -- falling back to injecting our own",
+                (unsigned long)wanted.count);
+        return nil;
+    }
+    YTLLogI(YTLCatMenu, @"adopt: took over %lu native queue row(s) for %@", (unsigned long)swapped, videoID);
+    return actions;
+}
+
 static id ytlInjectQueueActions(id actions, id renderers, UIView *fromView, id entry, id responder) {
     if (!ytlBool(@"enableQueue") || ![actions isKindOfClass:[NSArray class]]) return actions;
     NSString *videoID = ytlVideoIDFromMenuEntry(entry) ?: ytlVideoIDForAnchorView(fromView);
     YTLDBG(@"menu-queue: fromView=%@ videoID=%@", [fromView class], videoID);
     if (!videoID.length) return actions;   // not a video menu (comment/channel/other overflow)
+
+    // Adoption first when enabled; it returns nil if it could not take over any row, and we fall
+    // straight through to building our own. A failed adoption costs one pass over the actions.
+    if (ytlBool(@"adoptNativeQueueRows")) {
+        id adopted = ytlAdoptNativeQueueRows(actions, renderers, videoID, responder);
+        if (adopted) return adopted;
+    }
 
     YTLQueueManager *q = [YTLQueueManager shared];
     if (!responder) responder = [%c(YTUIUtils) topViewControllerForPresenting];
