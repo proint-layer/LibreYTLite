@@ -132,6 +132,14 @@ Adding a **setting** end-to-end:
 Identifiers change across YouTube releases, so re-derive them from the actual binary rather than trusting old constants:
 - `ipsw macho info --objc <YouTube binary>` — dumps the Objective-C class/protocol/method layout (the primary way to confirm a class name, selector, or property before hooking it). `otool` (`-ov`, `-L`, `-s __TEXT __cstring`) covers ObjC sections, linked libraries, and embedded C strings.
 - Cross-check against PoomSmart's YouTubeHeader, which tracks many of these across versions.
+- **Decompiler output stays off this repo.** Analysis databases, exported pseudocode, a decompiled
+  corpus — keep them local (`~/ghidra-projects`, a scratch dir, anywhere gitignored). This is a
+  public repo whose stated position is "only buildable source, no blobs" (§1), and decompiled
+  YouTube code is Google's copyrighted work: committing it would be redistributing their binary in
+  another form. Short excerpts inside an RE note, to explain a specific finding, are a different
+  thing and are what `re/*.md` is for — a wholesale dump is not. The useful durable artifact is the
+  *finding*, written down; the decompilation is working material that regenerates on demand and is
+  invalidated by the next YouTube release anyway.
 - Do **not** try to lift identifiers from the closed YTLite 5.x binary: it XOR-obfuscates its strings, so they won't appear in a plain dump. Rebuild them from the clean, live YouTube binary instead — consistent with this fork's from-source, no-obfuscation stance.
 
 ## 8. Instrument-and-verify — the pipeline for any hook or feature

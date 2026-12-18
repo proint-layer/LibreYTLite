@@ -13,3 +13,14 @@ YTClean/
 .vscode/
 compile_flags.txt
 resign.sh
+
+# Decompiler output and analysis databases — NEVER in this repo.
+# This is a public MIT fork whose whole stated position (AGENTS.md section 1) is "only buildable
+# source, no blobs". Decompiled YouTube code is Google's copyrighted work: committing a corpus of
+# it would be redistributing their binary in another form, and it would gut the one claim this
+# project makes about itself. Keep it on the machine that produced it.
+re/decomp/
+*.gzf
+*.rep/
+ghidra-projects/
+decomp/
