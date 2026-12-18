@@ -1091,10 +1091,20 @@ static NSMutableArray *ytlFilteredSections(NSArray *array) {
 
     if (ytlBool(@"noNotifsButton")) self.notificationButton.hidden = YES;
     if (ytlBool(@"noSearchButton")) self.searchButton.hidden = YES;
+    // AUDIT: the cast button has an accessor (-MDXButton) exactly like the two above. We were
+    // scanning every subview and string-comparing accessibilityIdentifier against
+    // "id.mdx.playbackroute.button" to find the same object the class hands out directly. Ask the
+    // view for its button; identifiers are for tests and traces, not for lookups.
+    if (ytlBool(@"noCast") && [self respondsToSelector:@selector(MDXButton)]) self.MDXButton.hidden = YES;
 
-    for (UIView *subview in self.subviews) {
-        if (ytlBool(@"noVoiceSearchButton") && [subview.accessibilityLabel isEqualToString:NSLocalizedString(@"search.voice.access", nil)]) subview.hidden = YES;
-        if (ytlBool(@"noCast") && [subview.accessibilityIdentifier isEqualToString:@"id.mdx.playbackroute.button"]) subview.hidden = YES;
+    // Voice search has no accessor on this class, so it stays a scan -- and it is the fragile
+    // one: it matches on a LOCALISED accessibility label, so it only works while the app's
+    // locale resolves "search.voice.access" to whatever the button happens to say. Left alone
+    // because there is nothing better to ask, not because it is good.
+    if (ytlBool(@"noVoiceSearchButton")) {
+        for (UIView *subview in self.subviews)
+            if ([subview.accessibilityLabel isEqualToString:NSLocalizedString(@"search.voice.access", nil)])
+                subview.hidden = YES;
     }
 }
 %end

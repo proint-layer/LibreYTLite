@@ -68,6 +68,7 @@ static inline NSInteger ytlIntTraced(NSString *key) {
 @interface YTRightNavigationButtons : UIView
 @property (nonatomic, strong) YTQTMButton *notificationButton;
 @property (nonatomic, strong) YTQTMButton *searchButton;
+@property (readonly, nonatomic) UIView *MDXButton;   // the cast button; see the noCast audit note
 @end
 
 @interface YTSearchViewController : UIViewController
