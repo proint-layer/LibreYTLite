@@ -141,11 +141,29 @@ time we answer differently, nobody is asking again. The push channel is
 `-[YTPlaylistPanelUpdateDelegate updatePlaylistPanelContents:]`, implemented by
 `YTWatchNextResponseViewController`.
 
-**The next thing to establish** is whether `_playlistPanelUpdateDelegate` is even wired for a
-singleton video. The plausible answer is no — with no server playlist, YouTube has no reason to
-connect the panel to the watch-next view controller — in which case the panel is not hidden so
-much as never built, and making it appear means constructing the presentation side too, not just
-flipping a flag.
+**Established on device:** `playlistPanelUpdateDelegate` is **nil**.
+
+```
+native-queue: gate is open; updateDelegate=NIL (panel was never wired for this video)
+```
+
+With no server playlist, YouTube never connects the panel controller to the watch-next view
+controller. The panel is not hidden — **it was never built**. There is no presentation layer to
+talk to, so there is nothing to push contents into.
+
+### Verdict on the panel
+
+Not worth constructing. Building the presentation side means standing up
+`YTPlaylistPanelCollectionViewController` and its coordinator ourselves and splicing them into the
+watch-next view hierarchy — which is reimplementing the panel, except coupled to YouTube's private
+view tree and therefore far more fragile across versions than `YTLQueueViewController`, which
+already does the job and breaks on nothing.
+
+**What the native queue is still good for is playback, not UI.** Items really are in YouTube's own
+queue (`count 1 -> 2 -> 3` observed). The open question worth answering is whether YouTube's own
+"next" advances through them once our paddle hijack is out of the way — if it does, `queuePaddles`
+and the `playbackControllerDidFinishPlayback:` auto-advance can both go, which is a real
+simplification. Test it by turning `queuePaddles` OFF with `nativeQueue` ON.
 
 ## Method lesson
 
