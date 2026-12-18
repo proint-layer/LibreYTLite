@@ -1921,6 +1921,8 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 - (id)videoRenderer;
 - (id)watchNextResponse;
 - (id)playlistEngagementPanelSupportedRenderers;
+- (id)playlistPanelUpdateDelegate;
+- (void)updatePlaylistPanelContents:(id)contents;
 - (NSUInteger)videoIndex;
 - (BOOL)isEndOfPlaylist;
 - (BOOL)playlistEngagementPanelVisible;
@@ -2129,6 +2131,33 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
                 shows = nowShows;
             } else {
                 YTLLogW(YTLCatQueue, @"native-queue: no video renderers readable off the queue");
+            }
+        }
+    }
+
+    // Gate open and the queue full, and the panel still does not draw -- because
+    // -shouldShowPlaylist is a question the PRESENTATION layer asks, and by the time we answer
+    // differently nobody is asking again. The push channel is
+    // -[YTPlaylistPanelUpdateDelegate updatePlaylistPanelContents:], implemented by
+    // YTWatchNextResponseViewController (the thing that owns `id.watch_next.view`).
+    //
+    // The open question is whether that delegate is even wired for a singleton: with no server
+    // playlist, YouTube has no reason to connect the panel to the watch-next view controller. If
+    // it is nil, the panel is not hidden so much as never built, and the presentation side has to
+    // be constructed too -- a much bigger job than flipping a flag. So report which it is before
+    // building anything. See re/QUEUE_PANEL_RE.md.
+    if (shows) {
+        id upd = [pc respondsToSelector:@selector(playlistPanelUpdateDelegate)]
+               ? [pc playlistPanelUpdateDelegate] : nil;
+        YTLLogW(YTLCatQueue, @"native-queue: gate is open; updateDelegate=%@",
+                upd ? NSStringFromClass([upd class]) : @"NIL (panel was never wired for this video)");
+        if ([upd respondsToSelector:@selector(updatePlaylistPanelContents:)]) {
+            @try {
+                [(id<YTLNativeQueueChain>)upd updatePlaylistPanelContents:
+                    [pc respondsToSelector:@selector(playlistPanelRenderer)] ? [pc playlistPanelRenderer] : nil];
+                YTLLogW(YTLCatQueue, @"native-queue: pushed contents to %@", NSStringFromClass([upd class]));
+            } @catch (NSException *e) {
+                YTLLogE(YTLCatQueue, @"native-queue: updatePlaylistPanelContents: threw %@ -- %@", e.name, e.reason);
             }
         }
     }

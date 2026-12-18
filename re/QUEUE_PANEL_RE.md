@@ -1,0 +1,155 @@
+# The native queue and its panel — how it actually fits together
+
+RE notes for YouTube **21.36.6**, written while making `nativeQueue` work. Re-derive before
+trusting on another version (AGENTS.md §7). Everything here was either read out of the binary or
+observed on device; where it is inference, it says so.
+
+## Why this exists
+
+We reimplemented the queue because "Add to queue" is Premium-gated. That gate is real, but it is
+on the **menu command**, not on the queue: the server hands a non-Premium account an upsell
+command where the real queue-add command would be, so no client handler ever fires. Everything
+behind that is ordinary playback machinery that free accounts use for every playlist and mix.
+
+## Three layers, fed from different places
+
+The single most useful thing to understand, and the thing that cost the most rounds to learn:
+**the queue, the panel's logic, and the panel's presentation are three separate objects**, and
+filling the first does nothing for the third.
+
+```
+  DATA        YTQueueItemsController         -appendQueueItem: / -insertQueueItem:atIndex:
+                                             built FIRST, before any panel exists
+                 ▲ _queueItemsController
+  LOGIC       YTQueueController
+                 ▲ .queueController
+              YTPlaylistPanelController      -shouldShowPlaylist      ← the gate
+                                             -refreshPlaylistCollectionViewController
+                                             -playlistPanelCollectionViewControllerWithParentResponder:
+                 ▲ .playlistPanelController
+              YTWatchController
+                 │ .playlistPanelUpdateDelegate
+                 ▼
+  PRESENT     YTWatchNextResponseViewController   -updatePlaylistPanelContents:
+              (owns `id.watch_next.view`, the area under the player)
+```
+
+Supporting cast: `YTPlaylistPanelActionCoordinator` holds the
+`YTPlaylistPanelCollectionViewController`; `YTWatchViewController` is the
+`YTPlaylistPanelControllerDelegate` (`playlistEngagementPanelWillCollapse`,
+`isPlaylistMiniBarVisible`, `willMakeWatchNextRequest:`).
+
+## Getting at the queue
+
+`-appendQueueItem:` is an ordinary instance method. There is no permission to obtain, only an
+instance to hold — so hold it:
+
+```objc
+%hook YTQueueItemsController
+- (id)initWithQueueItems:(id)items { id s = %orig; if (s) gItems = s; return s; }
+- (id)initWithQueueItems:(id)items omitUnplayableItems:(BOOL)omit { id s = %orig; if (s) gItems = s; return s; }
+%end
+```
+
+Hook **both** initialisers; YouTube picks between them.
+
+**Do not latch via `-[YTWatchController setPlaylistPanelController:]`.** That selector is in the
+binary and *never fires* — the owning class assigns its `_playlistPanelController` ivar directly,
+which no property hook can see. Construction cannot be bypassed that way; property setters can.
+
+Items are `YTQueueItem`, built with `+queueItemWithPlaylistPanelVideoRenderer:` from a
+`YTIPlaylistPanelVideoRenderer`. That renderer is a `GPBMessage` with **readwrite** `videoId`,
+`navigationEndpoint`, `title`, `thumbnail`, `shortBylineText` — the readonly `videoId` and
+`navigationEndpoint` you see in a class dump are the `YTClientBindingData` *protocol's*
+declarations, not the class's. `navigationEndpoint` takes exactly the
+`[YTICommand watchNavigationEndpointWithVideoID:]` we already build.
+
+**Confirmed on device**: appending a client-built item works, `count 0 -> 1`, repeatedly.
+
+### Ordering trap
+
+`YTQueueItemsController` is constructed **before** `YTPlaylistPanelController`. Anything you want
+to do to the panel at append time must be deferred — the panel is nil then. Observed:
+
+```
+.768  flushing 1 held video(s) (items-controller built)
+.770  ACCEPTED (append, count 0 -> 1)
+.771  panel latched
+```
+
+### The queue model
+
+YouTube's queue holds the **currently playing video at `videoIndex`**, with "up next" after it.
+Append into an empty queue and you get `count=1, videoIndex=0` — the one entry is both the current
+item and the last, so `isEndOfPlaylist` correctly returns YES. Seed the now-playing video at index
+0 first; then `count 1 -> 2` and `endOfPlaylist 1 -> 0`.
+
+## The gate: `-[YTPlaylistPanelController shouldShowPlaylist]`
+
+Read it rather than guessing at it. Method symbols are stripped from the symtab, so
+`ipsw macho disass --symbol` cannot find it and `--re` wants a shared cache. **radare2 resolves it
+from ObjC metadata**:
+
+```
+r2 -q -e scr.color=0 -c "ic YTPlaylistPanelController" <binary>   # -> 0x1016cebdc
+r2 -q -e scr.color=0 -c "s 0x1016cebdc; pd 48" <binary>
+```
+
+The decisive part:
+
+```
+ldr  x8, [x19, 0xa0]     ; _playlistEngagementPanelSupportedRenderers
+cmp  x8, 0
+cset w9, ne
+and  w22, w9, w10        ; w22 = (renderers != nil) && !w21
+cbz  x8, <end>           ; nil -> skip the other branch, w20 stays 0
+cbz  w21, <end>
+   ...                   ; -> w20
+<end>:
+orr  w8, w22, w20        ; return (w22 || w20)
+```
+
+**Nil that ivar and both terms are zero: the method returns NO regardless of everything else.**
+Offset `0xa0` = 160 in the ivar layout:
+
+```
+ 48  _playlistPanelRenderer
+ ...
+152  _watchNextResponse
+160  _playlistEngagementPanelSupportedRenderers   ← the gate
+168  _delegate
+192  _videoIndex
+200  _queueController
+```
+
+So `watchNextResponse` is only an **indirect** input — it is what
+`+playlistEngagementPanelSupportedRenderersWithWatchNextResponse:` consumes to produce the ivar.
+And `playlistPanelRenderer` is **not** consulted at all: we installed one, confirmed non-nil, and
+`shouldShowPlaylist` stayed 0.
+
+Setting the ivar (KVC falls through to it, the property being readonly) flips the gate:
+`shouldShow 0 -> 1`. **Confirmed on device.**
+
+## Where it still stops
+
+Gate open, queue populated, and the panel **still does not render**. A live accessibility dump of
+the portrait watch page shows the ordinary related-videos area (`id.watch_next.view`, channel bar,
+like/dislike, share) and nothing queue-shaped.
+
+That fits the layering: `shouldShowPlaylist` is a question the presentation layer asks, and by the
+time we answer differently, nobody is asking again. The push channel is
+`-[YTPlaylistPanelUpdateDelegate updatePlaylistPanelContents:]`, implemented by
+`YTWatchNextResponseViewController`.
+
+**The next thing to establish** is whether `_playlistPanelUpdateDelegate` is even wired for a
+singleton video. The plausible answer is no — with no server playlist, YouTube has no reason to
+connect the panel to the watch-next view controller — in which case the panel is not hidden so
+much as never built, and making it appear means constructing the presentation side too, not just
+flipping a flag.
+
+## Method lesson
+
+Three device rounds went into testing inputs that `shouldShowPlaylist` does not read. Ten minutes
+of disassembly named the one it does. **When behaviour depends on a decision inside someone else's
+code, read the decision.** Device rounds are for confirming what the code says, not for guessing
+what it might say — and the binary and r2 were available the whole time.
