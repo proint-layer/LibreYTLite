@@ -3585,9 +3585,34 @@ static void ytlDumpMenuActions(NSArray *actions) {
 // Inject our queue rows into the action list YTMenuController built for a video's menu, standing
 // in for the native (upsell) rows that ytlSuppressNativeQueueRow removed -- same two verbs, same
 // place in the sheet, except ours actually queue something.
-static id ytlInjectQueueActions(id actions, id renderers, UIView *fromView, id responder) {
+// AUDIT: the menu hook is HANDED an `entry` and we never looked at it, then went hunting for the
+// video ID by walking the anchor view's node subtree for a thumbnail URL and scraping 11 chars
+// out of it. Two layers of keyhole -- a view-tree search feeding a string parse -- for a value
+// the caller may simply be holding.
+//
+// Probe, do not assume: `entry` has no documented type here, so try the obvious accessors and
+// report which one answered. The view walk stays as the fallback until a device run says the
+// entry is reliable; if it is, the walk and its drift watch can both go.
+static NSString *ytlVideoIDFromMenuEntry(id entry) {
+    if (!entry) return nil;
+    for (NSString *key in @[@"videoId", @"videoID"]) {
+        SEL sel = NSSelectorFromString(key);
+        if (![entry respondsToSelector:sel]) continue;
+        id v = ytlSafeValueForKey(entry, key, @"enableQueue", YTL_SITE);
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] == 11) {
+            YTLLogD(YTLCatQueue, @"menu-queue: videoID from entry (%@.%@) -- no view walk needed",
+                    NSStringFromClass([entry class]), key);
+            return v;
+        }
+    }
+    YTLLogD(YTLCatQueue, @"menu-queue: entry %@ gave no videoID; walking the view",
+            NSStringFromClass([entry class]));
+    return nil;
+}
+
+static id ytlInjectQueueActions(id actions, id renderers, UIView *fromView, id entry, id responder) {
     if (!ytlBool(@"enableQueue") || ![actions isKindOfClass:[NSArray class]]) return actions;
-    NSString *videoID = ytlVideoIDForAnchorView(fromView);
+    NSString *videoID = ytlVideoIDFromMenuEntry(entry) ?: ytlVideoIDForAnchorView(fromView);
     YTLDBG(@"menu-queue: fromView=%@ videoID=%@", [fromView class], videoID);
     if (!videoID.length) return actions;   // not a video menu (comment/channel/other overflow)
 
@@ -3666,7 +3691,7 @@ static id ytlInjectPostActions(id actions, UIView *fromView, id entry);
     gYTLMenuVisibility = [NSMutableArray array];
     ytlDumpMenuRenderers(renderers);
     id built = %orig;
-    return ytlInjectPostActions(ytlInjectQueueActions(built, renderers, view, responder), view, entry);
+    return ytlInjectPostActions(ytlInjectQueueActions(built, renderers, view, entry, responder), view, entry);
 }
 %end
 
