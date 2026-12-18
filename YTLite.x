@@ -1630,6 +1630,38 @@ static void ytlPlayVideoID(NSString *videoID, id responder) {
 // The two ways it can fail are worth telling apart, because they need different fixes: no marker
 // at all means the path shape changed; a marker whose segment is not an 11-char ID means the
 // segment moved or got decorated. Warn is deliberate -- a shipped build can be asked.
+// Ask the cell for its video ID instead of parsing one out of a CDN URL.
+//
+// AUDIT NOTE. ytlVideoIDFromThumbnailURL below scrapes the 11 chars between /vi/ and the next
+// slash in a thumbnail URL. That is reading the data model through a keyhole: it works, but it
+// depends on a URL shape Google can change for reasons that have nothing to do with us, which is
+// exactly why it needed a drift watch. The node carries its own entry -- so ask it.
+//
+// Probe first, fall back always. The entry's type and whether it exposes a videoId are not
+// things to assume: this reports which source answered, so one session on device says whether the
+// URL scrape can be retired or has to stay as the backstop.
+@protocol YTLNodeEntry <NSObject>
+- (id)entry;
+@end
+
+static NSString *ytlVideoIDFromNodeEntry(id node) {
+    if (![node respondsToSelector:@selector(entry)]) return nil;
+    id entry = [(id<YTLNodeEntry>)node entry];
+    if (!entry) return nil;
+    for (NSString *key in @[@"videoId", @"videoID"]) {
+        if (![entry respondsToSelector:NSSelectorFromString(key)]) continue;
+        id v = ytlSafeValueForKey(entry, key, @"enableQueue", YTL_SITE);
+        if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] == 11) {
+            YTLLogD(YTLCatQueue, @"videoID from node entry (%@.%@) -- the URL scrape was not needed",
+                    NSStringFromClass([entry class]), key);
+            return v;
+        }
+    }
+    YTLLogD(YTLCatQueue, @"node entry %@ has no usable videoId; falling back to the URL scrape",
+            NSStringFromClass([entry class]));
+    return nil;
+}
+
 static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
     static NSUInteger window, hits, noMarker, badShape;
     NSString *s = url.absoluteString;
@@ -2048,11 +2080,11 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
     if (after == 0) return;
     BOOL shows = [panel respondsToSelector:@selector(shouldShowPlaylist)]
                ? [(id<YTLNativeQueueChain>)panel shouldShowPlaylist] : NO;
-    if (shows) return;
-
-    // (The gate ivar write that used to be here is gone with the forcing hook above -- same
-    // reason: it opened the door to a room that was never built. re/QUEUE_PANEL_RE.md has the
-    // disassembly that found it, which is still worth keeping even though the fix is not.)
+    // Deliberately NOT `if (shows) return;` any more. That early-out is why the push below had
+    // never actually run: on the one build where the gate was forced, `shows` was already YES
+    // here and we left before building anything to push. I then called the panel a dead end on
+    // the strength of an experiment that never executed. Build the contents and push them every
+    // time the queue has something; the work is idempotent and cheap.
 
     // THE PANEL HAS NO RENDERER TO DRAW.
     //
@@ -2116,6 +2148,28 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
                 [p respondsToSelector:@selector(playlistEngagementPanelVisible)] ? @([p playlistEngagementPanelVisible]) : @"n/a",
                 (unsigned long)after);
     }
+    // NOW PUSH IT. Setting playlistPanelRenderer only updates the controller's own state; the
+    // thing that draws lives behind YTPlaylistPanelUpdateDelegate
+    // (-updatePlaylistPanelContents:, implemented by YTWatchNextResponseViewController, which
+    // owns `id.watch_next.view`). That delegate IS set -- the two earlier readings of nil were
+    // taken before it was assigned -- so there is a real presenter here to talk to.
+    id<YTLNativeQueueChain> p2 = (id<YTLNativeQueueChain>)panel;
+    id contents = [p2 respondsToSelector:@selector(playlistPanelRenderer)] ? [p2 playlistPanelRenderer] : nil;
+    id upd = [p2 respondsToSelector:@selector(playlistPanelUpdateDelegate)] ? [p2 playlistPanelUpdateDelegate] : nil;
+    if (upd && contents && [upd respondsToSelector:@selector(updatePlaylistPanelContents:)]) {
+        @try {
+            [(id<YTLNativeQueueChain>)upd updatePlaylistPanelContents:contents];
+            YTLLogW(YTLCatQueue, @"native-queue: PUSHED %lu row(s) to %@ -- shouldShow now %d",
+                    (unsigned long)after, NSStringFromClass([upd class]), [p2 shouldShowPlaylist]);
+        } @catch (NSException *e) {
+            YTLLogE(YTLCatQueue, @"native-queue: updatePlaylistPanelContents: threw %@ -- %@", e.name, e.reason);
+        }
+    } else {
+        YTLLogW(YTLCatQueue, @"native-queue: nothing pushed -- delegate=%@ contents=%@",
+                upd ? NSStringFromClass([upd class]) : @"nil",
+                contents ? NSStringFromClass([contents class]) : @"nil");
+    }
+
     if ([panel respondsToSelector:@selector(refreshPlaylistCollectionViewController)])
         [(id<YTLNativeQueueChain>)panel refreshPlaylistCollectionViewController];
 }
@@ -2304,7 +2358,23 @@ static void ytlLatchPanel(id panel) {
 // Both initialisers, because YouTube chooses between them and a queue built through the one we
 // skipped would be invisible. If neither ever fires, YouTube builds no queue for this playback at
 // all, which is a different finding from "we could not reach it".
-// NOTE: there was a %hook here forcing -[YTPlaylistPanelController shouldShowPlaylist] to YES.
+// Force the gate. Removed once as "a button that does nothing", restored now that the contents
+// are actually pushed: the FAB (`playlist_fab_view`, "Show Playlist Videos") is the only way into
+// the panel, so without this there is no entry point to test at all. If the push still leaves it
+// empty, this comes out again -- a dead affordance is worse than none.
+%hook YTPlaylistPanelController
+- (BOOL)shouldShowPlaylist {
+    if (ytlBool(@"nativeQueue") && gYTLQueueItemsController
+        && [gYTLQueueItemsController respondsToSelector:@selector(count)]
+        && [(id<YTLNativeQueueChain>)gYTLQueueItemsController count] > 1)
+        return YES;
+    return %orig;
+}
+%end
+
+// NOTE (historical): the first version of the hook above also wrote
+// _playlistEngagementPanelSupportedRenderers directly, derived from the disassembly in
+// re/QUEUE_PANEL_RE.md. Returning YES does the same job without touching private state.
 // It worked, and it was a mistake. Forcing it made `playlist_fab_view` ("Show Playlist Videos")
 // appear on the watch page -- and tapping it did nothing, because the gate only decides whether
 // to OFFER the panel; the collection view controller behind it is still never built for a video
@@ -3396,7 +3466,7 @@ static NSURL *findImageURLInNode(ASDisplayNode *node, int depth) {
 // findImageURLInNode (first image, possibly the avatar) this keeps going until it finds a video.
 static NSString *ytlVideoIDInNode(ASDisplayNode *node, int depth) {
     if (!node || depth > 14) return nil;
-    NSString *vid = ytlVideoIDFromThumbnailURL(nodeImageURL(node));
+    NSString *vid = ytlVideoIDFromNodeEntry(node) ?: ytlVideoIDFromThumbnailURL(nodeImageURL(node));
     if (vid) return vid;
     for (ASDisplayNode *child in node.yogaChildren) { NSString *v = ytlVideoIDInNode(child, depth + 1); if (v) return v; }
     if ([node respondsToSelector:@selector(subnodes)]) {
