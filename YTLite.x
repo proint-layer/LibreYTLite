@@ -1983,6 +1983,11 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 // Panel state, read only to find out WHICH input makes shouldShowPlaylist say no.
 - (id)playlistPanelRenderer;
 - (void)setPlaylistPanelRenderer:(id)renderer;
+// YTQueueControllerObserver -- the callbacks YouTube itself sends when a queue changes.
+- (void)videosWillBeInsertedInQueueController:(id)qc;
+- (void)queueController:(id)qc didInsertVideoCount:(NSUInteger)count atIndex:(NSUInteger)index;
+- (void)numberOfItemsWillChangeInQueueController:(id)qc;
+- (void)queueController:(id)qc numberOfItemsDidChangeFrom:(NSUInteger)from to:(NSUInteger)to nowPlayingIndexChanged:(BOOL)changed;
 - (id)objectAtIndexedSubscript:(NSUInteger)idx;
 - (id)videoRenderer;
 - (id)watchNextResponse;
@@ -2210,6 +2215,45 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
         [(id<YTLNativeQueueChain>)panel refreshPlaylistCollectionViewController];
 }
 
+// Tell the queue's observers what we just did, the way YouTube tells them.
+//
+// This is the answer to a question I kept answering badly. YTPlaylistPanelController declares
+// <YTQueueControllerObserver> right there in its @interface -- it has observed the queue all
+// along. Appending straight into _queueItemsController skips YTQueueController's notification of
+// its observers, so the panel was never told anything had changed, and I kept trying to
+// compensate by shoving state into it by hand and then hunting for the right millisecond to do
+// it in.
+//
+// With a notification there is no millisecond to find. We say what happened; the panel reacts
+// when it is ready, by its own code path, building whatever it needs from the queue it already
+// has a pointer to. That is also why the protocols were worth reading and the signatures were
+// not enough: a signature says what you CAN call, a protocol says WHEN things happen.
+static void ytlNotifyQueueObservers(NSUInteger before, NSUInteger after, NSUInteger insertedAt) {
+    id panel = gYTLPanelController;
+    if (!panel || after <= before) return;
+    id qc = [panel respondsToSelector:@selector(queueController)]
+          ? [(id<YTLNativeQueueChain>)panel queueController] : nil;
+    if (!qc) { YTLLogD(YTLCatQueue, @"notify: no queueController to attribute the change to"); return; }
+    NSUInteger count = after - before;
+    @try {
+        id<YTLNativeQueueChain> p = (id<YTLNativeQueueChain>)panel;
+        // Same order YouTube uses: will-change, the insert itself, then the count change.
+        if ([panel respondsToSelector:@selector(videosWillBeInsertedInQueueController:)])
+            [p videosWillBeInsertedInQueueController:qc];
+        if ([panel respondsToSelector:@selector(numberOfItemsWillChangeInQueueController:)])
+            [p numberOfItemsWillChangeInQueueController:qc];
+        if ([panel respondsToSelector:@selector(queueController:didInsertVideoCount:atIndex:)])
+            [p queueController:qc didInsertVideoCount:count atIndex:insertedAt];
+        if ([panel respondsToSelector:@selector(queueController:numberOfItemsDidChangeFrom:to:nowPlayingIndexChanged:)])
+            [p queueController:qc numberOfItemsDidChangeFrom:before to:after nowPlayingIndexChanged:NO];
+        YTLLogW(YTLCatQueue, @"notify: told the panel %lu item(s) went in at %lu (%lu -> %lu)",
+                (unsigned long)count, (unsigned long)insertedAt,
+                (unsigned long)before, (unsigned long)after);
+    } @catch (NSException *e) {
+        YTLLogE(YTLCatQueue, @"notify: observer callback threw %@ -- %@", e.name, e.reason);
+    }
+}
+
 // Returns YES if the item reached the native queue. Never throws: every step is guarded, because
 // a spike that can crash the app is a spike nobody will leave switched on.
 static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
@@ -2277,8 +2321,11 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
                     (unsigned long)before, (unsigned long)after);
             return NO;
         }
-        // The panel often does not exist yet at this point -- see
-        // ytlNativeQueueEnsurePanelVisible for why that ordering is the normal case.
+        // Notify first: this is YouTube's own update path, and unlike the manual push it does
+        // not care when it is called -- the panel reacts whenever it is ready.
+        ytlNotifyQueueObservers(before, after, playNext ? 0 : before);
+        // The hand-built renderer push stays for now as a belt, until a device run shows the
+        // notification alone is enough. If it is, everything it does can go.
         ytlNativeQueueEnsurePanelVisible();
         // "not asked" is not "said no". The first version printed shouldShowPlaylist=0 while the
         // panel was nil and had never been consulted, which read as a definite answer and sent me
