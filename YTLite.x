@@ -1920,6 +1920,7 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 - (id)objectAtIndexedSubscript:(NSUInteger)idx;
 - (id)videoRenderer;
 - (id)watchNextResponse;
+- (void)updateWithWatchNextResponse:(id)response;
 - (NSUInteger)videoIndex;
 - (BOOL)isEndOfPlaylist;
 - (BOOL)playlistEngagementPanelVisible;
@@ -1934,6 +1935,9 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 @interface YTIPlaylistPanelVideoRenderer : NSObject
 - (void)setVideoId:(NSString *)videoId;
 - (void)setNavigationEndpoint:(id)endpoint;
+@end
+
+@interface YTIWatchNextResponse : NSObject
 @end
 
 @interface YTIPlaylistPanelRenderer : NSObject
@@ -2036,6 +2040,30 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
                ? [(id<YTLNativeQueueChain>)panel shouldShowPlaylist] : NO;
     if (shows) return;
 
+    // watchNextResponse is the last nil the device reports, and it is readonly -- the only way in
+    // is -updateWithWatchNextResponse:, which is also how YouTube itself populates this panel.
+    //
+    // Try an EMPTY response first, deliberately. A full one nests
+    // contents -> singleColumnWatchNextResults -> playlist -> playlistPanelRenderer, and building
+    // all of that to discover the check was only `!= nil` would be a lot of speculative protobuf.
+    // If empty is enough, we know the shape of the gate before paying for the depth; if it is
+    // not, we have learned that the contents are actually read and can build downward with
+    // reason. It goes BEFORE the renderer is installed because this call repopulates the panel
+    // from the response and would otherwise wipe what we just set.
+    id<YTLNativeQueueChain> pc = (id<YTLNativeQueueChain>)panel;
+    if ([pc respondsToSelector:@selector(watchNextResponse)] && ![pc watchNextResponse]
+        && [panel respondsToSelector:@selector(updateWithWatchNextResponse:)]) {
+        id empty = [[%c(YTIWatchNextResponse) alloc] init];
+        if (empty) {
+            [(id<YTLNativeQueueChain>)panel updateWithWatchNextResponse:empty];
+            BOOL afterUpdate = [pc shouldShowPlaylist];
+            YTLLogW(YTLCatQueue, @"native-queue: fed an empty watchNext -> stored=%@ shouldShow %d -> %d",
+                    [pc watchNextResponse] ? @"yes" : @"still nil", shows, afterUpdate);
+            shows = afterUpdate;
+            if (shows) return;
+        }
+    }
+
     // THE PANEL HAS NO RENDERER TO DRAW.
     //
     // -shouldShowPlaylist is almost certainly gated on playlistPanelRenderer, which normally
@@ -2128,6 +2156,28 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
         }
         id item = [qi queueItemWithPlaylistPanelVideoRenderer:renderer];
         if (!item) { YTLLogW(YTLCatQueue, @"native-queue: YTQueueItem build returned nil for %@", videoID); return NO; }
+
+        // SEED THE NOW-PLAYING VIDEO FIRST.
+        //
+        // YouTube's queue holds the CURRENT video at videoIndex, with "up next" after it. Append
+        // into an empty queue and you get count=1, videoIndex=0 -- so the one entry is both the
+        // current item and the last one, isEndOfPlaylist comes back YES, and the panel stays
+        // hidden because by its own model there is nothing next. That is exactly what the device
+        // reported: renderer installed, contents present, endOfPlaylist=1, still hidden.
+        //
+        // So put the playing video in at index 0 before ours goes in behind it. It costs one
+        // extra item and makes the queue mean what YouTube thinks a queue means.
+        if (before == 0 && gYTLLastActiveVID.length && ![gYTLLastActiveVID isEqualToString:videoID]) {
+            id seedR = ytlBuildPanelVideoRenderer(gYTLLastActiveVID);
+            id seed  = seedR ? [qi queueItemWithPlaylistPanelVideoRenderer:seedR] : nil;
+            if (seed && [items appendQueueItem:seed]) {
+                before = [items count];
+                YTLLogD(YTLCatQueue, @"native-queue: seeded now-playing %@ at index 0 (count=%lu)",
+                        gYTLLastActiveVID, (unsigned long)before);
+            } else {
+                YTLLogW(YTLCatQueue, @"native-queue: could not seed now-playing %@", gYTLLastActiveVID);
+            }
+        }
 
         BOOL ok = playNext && [items respondsToSelector:@selector(insertQueueItem:atIndex:)]
                 ? [items insertQueueItem:item atIndex:0]
