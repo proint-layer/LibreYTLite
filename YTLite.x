@@ -1914,6 +1914,15 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 - (NSUInteger)count;
 - (BOOL)shouldShowPlaylist;
 - (void)refreshPlaylistCollectionViewController;
+// Panel state, read only to find out WHICH input makes shouldShowPlaylist say no.
+- (id)playlistPanelRenderer;
+- (void)setPlaylistPanelRenderer:(id)renderer;
+- (id)objectAtIndexedSubscript:(NSUInteger)idx;
+- (id)videoRenderer;
+- (id)watchNextResponse;
+- (NSUInteger)videoIndex;
+- (BOOL)isEndOfPlaylist;
+- (BOOL)playlistEngagementPanelVisible;
 @end
 
 // Minimal declarations for the two private classes we construct. Not in PoomSmart's headers, so
@@ -1925,6 +1934,15 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 @interface YTIPlaylistPanelVideoRenderer : NSObject
 - (void)setVideoId:(NSString *)videoId;
 - (void)setNavigationEndpoint:(id)endpoint;
+@end
+
+@interface YTIPlaylistPanelRenderer : NSObject
+- (void)setTitle:(NSString *)title;
+- (void)setContentsArray:(NSMutableArray *)contents;
+@end
+
+@interface YTIPlaylistPanelRenderer_PlaylistPanelVideoSupportedRenderers : NSObject
+- (void)setPlaylistPanelVideoRenderer:(id)renderer;
 @end
 
 // The panel controller, latched when YouTube hands one to the watch controller. The first
@@ -2046,6 +2064,64 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
         }
         BOOL shows = [panel respondsToSelector:@selector(shouldShowPlaylist)]
                    ? [(id<YTLNativeQueueChain>)panel shouldShowPlaylist] : NO;
+
+        // THE PANEL HAS NO RENDERER TO DRAW.
+        //
+        // -shouldShowPlaylist is almost certainly gated on playlistPanelRenderer, which normally
+        // arrives inside the server's watchNext response. A singleton video has no playlist, so
+        // the server sends no panel, so the property is nil -- and no amount of queue appending
+        // changes that, because the queue and the thing that DRAWS the queue are different
+        // objects fed from different places.
+        //
+        // The renderer is a GPBMessage with readwrite fields, so build one: a title plus a
+        // contentsArray of wrappers, each holding the same YTIPlaylistPanelVideoRenderer the
+        // queue items already carry. Read those back off the live queue rather than keeping a
+        // parallel copy -- one source of truth, and it stays right if YouTube mutates the queue.
+        if (!shows && panel && [panel respondsToSelector:@selector(setPlaylistPanelRenderer:)]) {
+            id<YTLNativeQueueChain> p = (id<YTLNativeQueueChain>)panel;
+            id existing = [p respondsToSelector:@selector(playlistPanelRenderer)] ? [p playlistPanelRenderer] : nil;
+            if (!existing) {
+                id pr = [[%c(YTIPlaylistPanelRenderer) alloc] init];
+                NSMutableArray *contents = [NSMutableArray array];
+                for (NSUInteger i = 0; i < after; i++) {
+                    id qItem = [items respondsToSelector:@selector(objectAtIndexedSubscript:)]
+                             ? [items objectAtIndexedSubscript:i] : nil;
+                    id vr = [qItem respondsToSelector:@selector(videoRenderer)]
+                          ? [(id<YTLNativeQueueChain>)qItem videoRenderer] : nil;
+                    if (!vr) continue;
+                    id wrap = [[%c(YTIPlaylistPanelRenderer_PlaylistPanelVideoSupportedRenderers) alloc] init];
+                    [wrap setValue:vr forKey:@"playlistPanelVideoRenderer"];
+                    [contents addObject:wrap];
+                }
+                if (contents.count) {
+                    [pr setValue:LOC(@"ViewQueue") forKey:@"title"];
+                    [pr setValue:contents forKey:@"contentsArray"];
+                    [p setPlaylistPanelRenderer:pr];
+                    BOOL nowShows = [p shouldShowPlaylist];
+                    YTLLogW(YTLCatQueue, @"native-queue: built a panel renderer with %lu row(s) "
+                                         @"-> shouldShowPlaylist %d -> %d",
+                            (unsigned long)contents.count, shows, nowShows);
+                    shows = nowShows;
+                } else {
+                    YTLLogW(YTLCatQueue, @"native-queue: no video renderers readable off the queue");
+                }
+            }
+        }
+
+        // Whatever the state ended up, say which input is still wrong.
+        if (!shows && panel) {
+            id<YTLNativeQueueChain> p = (id<YTLNativeQueueChain>)panel;
+            id renderer = [p respondsToSelector:@selector(playlistPanelRenderer)] ? [p playlistPanelRenderer] : nil;
+            id wnext    = [p respondsToSelector:@selector(watchNextResponse)]     ? [p watchNextResponse]     : nil;
+            YTLLogW(YTLCatQueue, @"native-queue: panel hidden -- renderer=%@ watchNext=%@ "
+                                 @"videoIndex=%@ endOfPlaylist=%@ engagementVisible=%@ queueCount=%lu",
+                    renderer ? NSStringFromClass([renderer class]) : @"nil",
+                    wnext ? NSStringFromClass([wnext class]) : @"nil",
+                    [p respondsToSelector:@selector(videoIndex)] ? @([p videoIndex]) : @"n/a",
+                    [p respondsToSelector:@selector(isEndOfPlaylist)] ? @([p isEndOfPlaylist]) : @"n/a",
+                    [p respondsToSelector:@selector(playlistEngagementPanelVisible)] ? @([p playlistEngagementPanelVisible]) : @"n/a",
+                    (unsigned long)after);
+        }
         if ([panel respondsToSelector:@selector(refreshPlaylistCollectionViewController)])
             [(id<YTLNativeQueueChain>)panel refreshPlaylistCollectionViewController];
         YTLLogW(YTLCatQueue, @"native-queue: ACCEPTED %@ (%@, count %lu -> %lu, "
