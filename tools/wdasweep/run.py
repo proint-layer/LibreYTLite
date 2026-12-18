@@ -4,7 +4,7 @@ import os, sys, time
 from .config   import OUT, LOGLEVEL
 from .wda      import S
 from .tree     import dump_tree
-from .device   import (kill_app, set_profile, set_log_level, clear_log,
+from .device   import (kill_app, set_profile, clear_profile, set_log_level, clear_log,
                        pull_log, pull_piplog, pull_ytllog)
 from .journeys import JOURNEYS
 from .profiles import PROFILES, PLAN
@@ -67,6 +67,14 @@ def main():
         all_risks += risks; all_pips += pips; all_warns += warns
         print("  == %-6s flags=%-4d FLAGRISK=%-3d PIP=%-3d YTLLog lines=%-5d WRN/ERR=%d"
               % (prof, len(got), len(risks), len(pips), len(ytl.splitlines()), len(warns)))
+
+    # Always hand the device back in a usable state, whatever the sweep did or how it ended.
+    if not clear_profile():
+        print("  !! COULD NOT CLEAR THE FLAG PROFILE -- the device may still have every flag")
+        print("     forced on, and the settings screen cannot override it. Re-run, or delete")
+        print("     Documents/YTLSweep.txt from the app container by hand.")
+    else:
+        print("\n  (flag profile cleared -- settings are the user's again)")
 
     print("\n================ COVERAGE ================")
     for p, g in per_profile.items():

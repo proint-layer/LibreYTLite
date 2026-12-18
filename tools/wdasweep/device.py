@@ -20,6 +20,19 @@ def kill_app():
                     "--device", DEVICE, "--bundle-identifier", BUNDLE],
                    capture_output=True)
 
+def clear_profile():
+    """Remove the flag-forcing profile from the device.
+
+    MUST run at the end of a sweep. The control file makes a FLAG_DEBUG build force every boolean
+    flag at READ time, which the settings screen cannot override -- so a sweep that exits without
+    clearing it leaves the user with every conflicting option switched on and no way to turn any
+    of them off. That happened: `all=on` sat on the device for hours and quietly confounded
+    manual testing, and nothing in the harness had ever deleted it.
+    """
+    f = os.path.join(OUT, SWEEPF)
+    open(f, "w").write("label=cleared\n")
+    return dev_put(f, "Documents/" + SWEEPF)
+
 def set_profile(text):
     f = os.path.join(OUT, SWEEPF)
     open(f, "w").write(text + "\n")
