@@ -2481,6 +2481,7 @@ static BOOL ytlQueuePaddlesActive(void) {
 // then YouTube builds no playlist panel for a singleton at all -- and there is no native queue to
 // append to, rather than one we are failing to reach.
 static void ytlNativeQueueFlush(NSString *trigger);
+static void ytlNativeQueueControllerReady(id controller, NSString *why);
 
 // A new items controller means a new watch session and a queue that starts over, so the
 // baseline and the told-them-yet flag reset with it. Getting this wrong means either telling the
@@ -2492,7 +2493,22 @@ static void ytlNativeQueueAdopt(id itemsController) {
     gYTLNativeQueueNotified = NO;
     YTLLogD(YTLCatQueue, @"native-queue: items controller adopted (baseline=%lu)",
             (unsigned long)gYTLNativeQueueBaseline);
-    ytlNativeQueueFlush(@"items-controller built");
+    // Deliberately NOT flushing here. YTQueueItemsController is constructed INSIDE
+    // YTQueueController's init, so at this moment gYTLQueueController is still nil -- and
+    // flushing now means every insert takes the private items-controller path and skips the
+    // public API that notifies observers. The device said exactly that: "ACCEPTED ... (append)"
+    // at the same millisecond as "queue controller latched", with no "inserted via
+    // YTQueueController" line anywhere.
+    //
+    // Wait for the owner. ytlNativeQueueControllerReady is where the flush belongs.
+}
+
+// The queue controller is constructed LAST of the pair, so this is the first moment the public
+// insert API exists. Flush held videos here, not when the storage appeared.
+static void ytlNativeQueueControllerReady(id controller, NSString *why) {
+    gYTLQueueController = controller;
+    YTLLogD(YTLCatQueue, @"native-queue: %@", why);
+    ytlNativeQueueFlush(@"queue-controller ready");
 }
 
 static void ytlNativeQueueFlush(NSString *trigger) {
@@ -2623,12 +2639,12 @@ static void ytlLatchPanel(id panel) {
 %hook YTQueueController
 - (id)initWithAccountID:(id)accountID parentResponder:(id)responder {
     id s = %orig;
-    if (s) { gYTLQueueController = s; YTLLogD(YTLCatQueue, @"native-queue: queue controller latched"); }
+    if (s) ytlNativeQueueControllerReady(s, @"queue controller latched");
     return s;
 }
 - (id)initWithAccountID:(id)accountID restorableQueueState:(id)state parentResponder:(id)responder {
     id s = %orig;
-    if (s) { gYTLQueueController = s; YTLLogD(YTLCatQueue, @"native-queue: queue controller latched (restorable)"); }
+    if (s) ytlNativeQueueControllerReady(s, @"queue controller latched (restorable)");
     return s;
 }
 %end
