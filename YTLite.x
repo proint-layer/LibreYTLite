@@ -1977,6 +1977,7 @@ static NSMutableArray<NSString *> *gYTLNativeQueuePending;
 // chance to be nil. -appendQueueItem: is just an instance method: there is no permission to
 // obtain, only an instance. So hold the instance.
 static __weak id gYTLQueueItemsController;
+static __weak id gYTLWatchNextVC;   // the presenter (YTWatchNextResponseViewController)
 
 // Walk to the live YTQueueItemsController, naming the first link that breaks. Typed through a
 // protocol rather than -performSelector: so ARC does not warn about unknown return ownership.
@@ -2364,6 +2365,65 @@ static void ytlLatchPanel(id panel) {
 // Both initialisers, because YouTube chooses between them and a queue built through the one we
 // skipped would be invisible. If neither ever fires, YouTube builds no queue for this playback at
 // all, which is a different finding from "we could not reach it".
+// We are a TWEAK, not a client of this API. For a while I was trying to satisfy YouTube's
+// data model -- forge a watchNext response, construct the objects it would have produced -- when
+// the whole point of a hook is that we can answer a question differently without conforming to
+// anything. %orig is for when we want YouTube's WORK; it is not required to disagree with its
+// VERDICT.
+//
+// So: say YES to the gate directly, instead of reverse-engineering an ivar that makes it say YES.
+// Same effect, no private state written, and it survives the ivar moving.
+%hook YTPlaylistPanelController
+- (BOOL)shouldShowPlaylist {
+    if (ytlBool(@"nativeQueue") && gYTLQueueItemsController
+        && [gYTLQueueItemsController respondsToSelector:@selector(count)]
+        && [(id<YTLNativeQueueChain>)gYTLQueueItemsController count] > 1) {
+        YTLLogD(YTLCatQueue, @"native-queue: forcing shouldShowPlaylist YES (orig=%d)", %orig);
+        return YES;
+    }
+    return %orig;
+}
+%end
+
+// The presenter. Latched so there is something real to wire in when YouTube leaves the link nil.
+%hook YTWatchNextResponseViewController
+- (void)viewDidLoad {
+    %orig;
+    gYTLWatchNextVC = self;
+    YTLLogD(YTLCatQueue, @"native-queue: watch-next VC latched");
+}
+%end
+
+// THE CONSTRUCTION MOMENT. The delegate and the response arrive together here, which is why a
+// singleton never gets a panel: nothing upstream has a playlist to wire. Log what actually comes
+// through -- is the delegate nil, or is it set and simply never used? -- and, when it is nil and
+// we have a queue, put our latched presenter in afterwards.
+%hook YTWatchController
+- (void)setAutoplayAutonavController:(id)c infoCardContainer:(id)ic playlistPanelUpdateDelegate:(id)upd
+                    watchNextResults:(id)wnr descriptionDetails:(id)dd teaserCarousel:(id)tc
+                     currentEndpoint:(id)ce videoReportingRenderers:(id)vrr addToMenuRenderer:(id)amr
+                   addToMenuEndpoint:(id)ame addToMenuLongPressEndpoint:(id)amlp shareEndpoint:(id)se
+                   watchNextResponse:(id)resp {
+    %orig;
+    if (!ytlBool(@"nativeQueue")) return;
+    YTLLogW(YTLCatQueue, @"native-queue: watch setup -- updateDelegate=%@ watchNextResults=%@ response=%@",
+            upd ? NSStringFromClass([upd class]) : @"nil",
+            wnr ? NSStringFromClass([wnr class]) : @"nil",
+            resp ? NSStringFromClass([resp class]) : @"nil");
+    id panel = gYTLPanelController;
+    if (!panel || upd) return;
+    id presenter = gYTLWatchNextVC ?: upd;
+    if (!presenter) { YTLLogW(YTLCatQueue, @"native-queue: no presenter to wire"); return; }
+    @try {
+        [panel setValue:presenter forKey:@"playlistPanelUpdateDelegate"];
+        YTLLogW(YTLCatQueue, @"native-queue: wired %@ as the panel update delegate",
+                NSStringFromClass([presenter class]));
+    } @catch (NSException *e) {
+        YTLLogE(YTLCatQueue, @"native-queue: could not wire the update delegate -- %@", e.reason);
+    }
+}
+%end
+
 %hook YTQueueItemsController
 - (id)initWithQueueItems:(id)items {
     id s = %orig;
