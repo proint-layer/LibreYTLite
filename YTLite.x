@@ -1983,6 +1983,8 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 // Panel state, read only to find out WHICH input makes shouldShowPlaylist say no.
 - (id)playlistPanelRenderer;
 - (void)setPlaylistPanelRenderer:(id)renderer;
+// YTQueueController's OWN insert. It owns the observers, so going through it notifies them.
+- (void)insertQueueItems:(NSArray *)items atIndex:(unsigned long long)index;
 // YTQueueControllerObserver -- the callbacks YouTube itself sends when a queue changes.
 - (void)videosWillBeInsertedInQueueController:(id)qc;
 - (void)queueController:(id)qc didInsertVideoCount:(NSUInteger)count atIndex:(NSUInteger)index;
@@ -2048,6 +2050,7 @@ static NSMutableArray<NSString *> *gYTLNativeQueuePending;
 // chance to be nil. -appendQueueItem: is just an instance method: there is no permission to
 // obtain, only an instance. So hold the instance.
 static __weak id gYTLQueueItemsController;
+static __weak id gYTLQueueController;   // owns the observer list and the public insert
 static __weak id gYTLWatchNextVC;   // the presenter (YTWatchNextResponseViewController)
 
 // Walk to the live YTQueueItemsController, naming the first link that breaks. Typed through a
@@ -2228,6 +2231,38 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
 // when it is ready, by its own code path, building whatever it needs from the queue it already
 // has a pointer to. That is also why the protocols were worth reading and the signatures were
 // not enough: a signature says what you CAN call, a protocol says WHEN things happen.
+static void ytlNotifyQueueObservers(NSUInteger before, NSUInteger after, NSUInteger insertedAt);
+static void ytlNativeQueueEnsurePanelVisible(void);
+
+// How long the queue was before we touched it this session, and whether we have told anyone.
+// Reset when a fresh YTQueueItemsController is built, because each watch session gets a new one.
+static NSUInteger gYTLNativeQueueBaseline;
+static BOOL gYTLNativeQueueNotified;
+
+// Deliver the observer callbacks, from the one place that has a recipient.
+//
+// The first version of this fired straight after the append and opened with `if (!panel) return`
+// -- which is nil at that moment, because the items controller is built BEFORE the panel. It
+// would have returned silently, without even a log, and I would have read the absence as the
+// notification not working rather than not being sent. Having a notification does not help if
+// the thing being notified does not exist yet.
+//
+// So: record what we inserted, and deliver when there is someone to deliver to. The baseline is
+// the count before OUR first insertion -- including the seed -- so the panel is told about the
+// whole change, not just the part after the seed.
+static void ytlNativeQueueDeliverNotification(NSString *trigger) {
+    id panel = gYTLPanelController;
+    id<YTLNativeQueueChain> items = gYTLQueueItemsController;
+    if (!panel || !items || gYTLNativeQueueNotified) return;
+    if (![items respondsToSelector:@selector(count)]) return;
+    NSUInteger after = [items count];
+    if (after <= gYTLNativeQueueBaseline) return;
+    gYTLNativeQueueNotified = YES;
+    ytlNotifyQueueObservers(gYTLNativeQueueBaseline, after, gYTLNativeQueueBaseline);
+    YTLLogD(YTLCatQueue, @"native-queue: delivered on %@", trigger);
+    ytlNativeQueueEnsurePanelVisible();
+}
+
 static void ytlNotifyQueueObservers(NSUInteger before, NSUInteger after, NSUInteger insertedAt) {
     id panel = gYTLPanelController;
     if (!panel || after <= before) return;
@@ -2308,9 +2343,36 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
             }
         }
 
-        BOOL ok = playNext && [items respondsToSelector:@selector(insertQueueItem:atIndex:)]
-                ? [items insertQueueItem:item atIndex:0]
-                : [items appendQueueItem:item];
+        // PREFER YOUTUBE'S OWN INSERT.
+        //
+        // -[YTQueueController insertQueueItems:atIndex:] is the public mutation entry point, and
+        // the queue controller is what owns the observers -- so going through it does the insert
+        // AND notifies everything that cares, including the playlist panel, by YouTube's own code
+        // path. Every observer callback I was preparing to send by hand is one this already
+        // sends, at the right moment, without us knowing when that moment is.
+        //
+        // We were reaching past it into _queueItemsController, which is the storage behind it.
+        // That stores the item and tells nobody -- which is the entire reason the panel never
+        // updated and the entire reason there was a timing problem to solve.
+        //
+        // The items-controller path stays as the fallback: it is what we proved works for
+        // insertion, and if the public API is not there on some version we still queue.
+        BOOL ok = NO, viaController = NO;
+        NSUInteger insertAt = playNext ? 0 : before;
+        id<YTLNativeQueueChain> qc = gYTLQueueController;
+        if (qc && [qc respondsToSelector:@selector(insertQueueItems:atIndex:)]) {
+            @try {
+                [qc insertQueueItems:@[item] atIndex:insertAt];
+                ok = viaController = YES;
+            } @catch (NSException *e) {
+                YTLLogW(YTLCatQueue, @"native-queue: insertQueueItems:atIndex: threw %@ -- %@; "
+                                     @"falling back to the items controller", e.name, e.reason);
+            }
+        }
+        if (!ok)
+            ok = playNext && [items respondsToSelector:@selector(insertQueueItem:atIndex:)]
+               ? [items insertQueueItem:item atIndex:0]
+               : [items appendQueueItem:item];
         NSUInteger after = [items respondsToSelector:@selector(count)] ? [items count] : 0;
 
         // The count is the only honest proof. A method that returns YES and leaves the queue the
@@ -2321,12 +2383,15 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
                     (unsigned long)before, (unsigned long)after);
             return NO;
         }
-        // Notify first: this is YouTube's own update path, and unlike the manual push it does
-        // not care when it is called -- the panel reacts whenever it is ready.
-        ytlNotifyQueueObservers(before, after, playNext ? 0 : before);
-        // The hand-built renderer push stays for now as a belt, until a device run shows the
-        // notification alone is enough. If it is, everything it does can go.
-        ytlNativeQueueEnsurePanelVisible();
+        // Only hand-notify when we had to use the private path. Through the queue controller,
+        // YouTube has already told its observers -- doing it again would report the same insert
+        // twice.
+        if (viaController) {
+            gYTLNativeQueueNotified = YES;    // YouTube did it; don't double-report
+            YTLLogI(YTLCatQueue, @"native-queue: inserted via YTQueueController -- observers notified by YouTube");
+        } else {
+            ytlNativeQueueDeliverNotification(@"append");   // no-ops until the panel is up
+        }
         // "not asked" is not "said no". The first version printed shouldShowPlaylist=0 while the
         // panel was nil and had never been consulted, which read as a definite answer and sent me
         // looking in the wrong place for a round.
@@ -2415,6 +2480,21 @@ static BOOL ytlQueuePaddlesActive(void) {
 // This also answers a question the setter never could: if NEITHER init fires while a video plays,
 // then YouTube builds no playlist panel for a singleton at all -- and there is no native queue to
 // append to, rather than one we are failing to reach.
+static void ytlNativeQueueFlush(NSString *trigger);
+
+// A new items controller means a new watch session and a queue that starts over, so the
+// baseline and the told-them-yet flag reset with it. Getting this wrong means either telling the
+// panel about a change that already happened or never telling it at all.
+static void ytlNativeQueueAdopt(id itemsController) {
+    gYTLQueueItemsController = itemsController;
+    gYTLNativeQueueBaseline = [itemsController respondsToSelector:@selector(count)]
+                            ? [(id<YTLNativeQueueChain>)itemsController count] : 0;
+    gYTLNativeQueueNotified = NO;
+    YTLLogD(YTLCatQueue, @"native-queue: items controller adopted (baseline=%lu)",
+            (unsigned long)gYTLNativeQueueBaseline);
+    ytlNativeQueueFlush(@"items-controller built");
+}
+
 static void ytlNativeQueueFlush(NSString *trigger) {
     if (gYTLNativeQueuePending.count == 0) return;
     // Copy and clear FIRST: ytlNativeQueueAppend puts failures back on this list, and mutating an
@@ -2431,7 +2511,7 @@ static void ytlLatchPanel(id panel) {
     YTLLogD(YTLCatQueue, @"native-queue: panel latched (%@)", NSStringFromClass([panel class]));
     if (!panel) return;
     ytlNativeQueueFlush(@"panel built");
-    ytlNativeQueueEnsurePanelVisible();   // the append has almost always happened by now
+    ytlNativeQueueDeliverNotification(@"panel latched");
 }
 
 // Latch the items controller the moment one is built. This is the object -appendQueueItem: lives
@@ -2510,7 +2590,7 @@ static void ytlLatchPanel(id panel) {
         // .448, and the delegate present at +1.3s. Every earlier attempt pushed before the thing
         // it was pushing to existed. So push HERE, where we have just confirmed a delegate.
         YTLLogD(YTLCatQueue, @"native-queue: panel already has a delegate (%@)", NSStringFromClass([existing class]));
-        ytlNativeQueueEnsurePanelVisible();
+        ytlNativeQueueDeliverNotification(@"watch-setup (delegate confirmed)");
         return;
     }
     id presenter = upd ?: gYTLWatchNextVC;
@@ -2538,15 +2618,30 @@ static void ytlLatchPanel(id panel) {
 }
 %end
 
+// Latch the queue controller itself. It is the object with the public mutation API and the
+// observer list, so holding it is what lets us stop poking its storage directly.
+%hook YTQueueController
+- (id)initWithAccountID:(id)accountID parentResponder:(id)responder {
+    id s = %orig;
+    if (s) { gYTLQueueController = s; YTLLogD(YTLCatQueue, @"native-queue: queue controller latched"); }
+    return s;
+}
+- (id)initWithAccountID:(id)accountID restorableQueueState:(id)state parentResponder:(id)responder {
+    id s = %orig;
+    if (s) { gYTLQueueController = s; YTLLogD(YTLCatQueue, @"native-queue: queue controller latched (restorable)"); }
+    return s;
+}
+%end
+
 %hook YTQueueItemsController
 - (id)initWithQueueItems:(id)items {
     id s = %orig;
-    if (s) { gYTLQueueItemsController = s; ytlNativeQueueFlush(@"items-controller built"); }
+    if (s) { ytlNativeQueueAdopt(s); }
     return s;
 }
 - (id)initWithQueueItems:(id)items omitUnplayableItems:(BOOL)omit {
     id s = %orig;
-    if (s) { gYTLQueueItemsController = s; ytlNativeQueueFlush(@"items-controller built"); }
+    if (s) { ytlNativeQueueAdopt(s); }
     return s;
 }
 %end
