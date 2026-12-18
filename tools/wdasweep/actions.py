@@ -96,7 +96,10 @@ def safe_cell_rect(s, timeout=8):
             if not isinstance(n, dict): return
             if (n.get("name") or "") == CELL:
                 r = n.get("rect") or {}
-                if r.get("width", 0) > 40 and r.get("height", 0) > 120 and 200 < r.get("y", 0) < 620:
+                # Band widened after a long-press found nothing twice: a cell can sit low on
+                # screen and still be entirely usable. Too narrow a band fails the step and reads
+                # as a tweak bug.
+                if r.get("width", 0) > 40 and r.get("height", 0) > 120 and 150 < r.get("y", 0) < 700:
                     found.append(r)
             for c in (n.get("children") or []): w(c)
         w(src)
