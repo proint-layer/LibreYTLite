@@ -342,7 +342,6 @@ static void ytlScanAndCacheImages(NSData *data) {
 // log; export/clear in Advanced) so it can be captured UNTETHERED. The failure signature is an
 // "APP -> background" with no following "didStart" (and/or possible stuck 0). ytlPipEvent is
 // defined after the queue statics below (so it can stamp the current video ID); it also os_logs.
-static void ytlPipEvent(NSString *event);
 @interface MLPIPController : NSObject
 - (BOOL)pictureInPicturePossible;
 - (BOOL)pictureInPictureActive;
@@ -412,11 +411,11 @@ static void ytlPipRearm(MLPIPController *pip, NSString *reason) {
     // there was no way to tell "the fix ran and declined to act" from "the fix never ran". Say so.
     if (!ytlBool(@"pipReentryFix")) {
         static dispatch_once_t once;   // once per launch -- this would otherwise log every foreground
-        dispatch_once(&once, ^{ ytlPipEvent(@"reentry-fix: DISABLED by setting"); });
+        dispatch_once(&once, ^{ YTLLogD(YTLCatPiP, @"reentry-fix: DISABLED by setting"); });
         return;
     }
     if (!pip) {
-        ytlPipEvent([NSString stringWithFormat:@"reentry-fix: no controller (%@)", reason]);
+        YTLLogW(YTLCatPiP, @"reentry-fix: no controller (%@)", reason);
         return;
     }
     // Never re-arm while a DIFFERENT controller owns the live PiP. The per-attempt guard further
@@ -427,9 +426,8 @@ static void ytlPipRearm(MLPIPController *pip, NSString *reason) {
     if (live && live != pip) {
         @try {
             if ([live pictureInPictureActive]) {
-                ytlPipEvent([NSString stringWithFormat:
-                    @"reentry-fix: SKIP ALL (%@) -- another controller owns live PiP (live=%p target=%p)",
-                    reason, (void *)live, (void *)pip]);
+                YTLLogD(YTLCatPiP, @"reentry-fix: SKIP ALL (%@) -- another controller owns live PiP (live=%p target=%p)",
+                    reason, (void *)live, (void *)pip);
                 return;
             }
         } @catch (__unused id e) {}
@@ -444,11 +442,11 @@ static void ytlPipRearm(MLPIPController *pip, NSString *reason) {
     static NSTimeInterval lastSchedule = 0;
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
     if (!authoritative && now - lastSchedule < 1.5) {
-        ytlPipEvent([NSString stringWithFormat:@"reentry-fix: coalesced (%@)", reason]);
+        YTLLogD(YTLCatPiP, @"reentry-fix: coalesced (%@)", reason);
         return;
     }
     lastSchedule = now;
-    ytlPipEvent([NSString stringWithFormat:@"reentry-fix: scheduled x8 (%@) target=%p", reason, (void *)pip]);
+    YTLLogD(YTLCatPiP, @"reentry-fix: scheduled x8 (%@) target=%p", reason, (void *)pip);
     __weak MLPIPController *weak = pip;
     // 8 x 0.6s = 4.8s. The old 4 attempts covered 2.4s, which was fine when we armed
     // regardless; now that a cold layer makes us HOLD, the window has to outlast the warm-up --
@@ -456,7 +454,7 @@ static void ytlPipRearm(MLPIPController *pip, NSString *reason) {
     for (int attempt = 1; attempt <= 8; attempt++) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * attempt * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             MLPIPController *s = weak;
-            if (!s) { ytlPipEvent([NSString stringWithFormat:@"reentry-fix: #%d controller gone", attempt]); return; }
+            if (!s) { YTLLogW(YTLCatPiP, @"reentry-fix: #%d controller gone", attempt); return; }
             @try {
                 // Read both ONCE: the guard and the log must report the same observation, and a
                 // second send could legitimately return a different value mid-transition.
@@ -467,7 +465,7 @@ static void ytlPipRearm(MLPIPController *pip, NSString *reason) {
                 // what the guard saw, which is exactly the evidence needed to judge whether a
                 // re-arm ever lands on a live PiP.
                 if (act || poss) {
-                    ytlPipEvent([NSString stringWithFormat:@"reentry-fix: skip #%d (active=%d possible=%d)", attempt, act, poss]);
+                    YTLLogD(YTLCatPiP, @"reentry-fix: skip #%d (active=%d possible=%d)", attempt, act, poss);
                     return;
                 }
                 // Arm only a layer that can draw. status=0 (nothing ever enqueued) AND
@@ -476,13 +474,12 @@ static void ytlPipRearm(MLPIPController *pip, NSString *reason) {
                 // evidence-only: if the fields cannot be read it returns NO and we behave as
                 // before, so a YouTube rename degrades to the old behaviour, not to no fix.
                 if (ytlPipLayerCold(s)) {
-                    ytlPipEvent([NSString stringWithFormat:
-                        @"reentry-fix: HOLD #%d -- layer cold (nothing enqueued); arming it would make a black PiP", attempt]);
+                    YTLLogW(YTLCatPiP, @"reentry-fix: HOLD #%d -- layer cold (nothing enqueued); arming it would make a black PiP", attempt);
                     return;
                 }
-                ytlPipEvent([NSString stringWithFormat:@"reentry-fix: re-arm #%d (active=0 possible=0)", attempt]);
+                YTLLogD(YTLCatPiP, @"reentry-fix: re-arm #%d (active=0 possible=0)", attempt);
                 [s activatePiPController];
-                ytlPipEvent([NSString stringWithFormat:@"reentry-fix: after re-arm #%d possible=%d", attempt, [s pictureInPicturePossible]]);
+                YTLLogD(YTLCatPiP, @"reentry-fix: after re-arm #%d possible=%d", attempt, [s pictureInPicturePossible]);
             } @catch (__unused id e) {}
         });
     }
@@ -502,24 +499,24 @@ static void ytlPipRearm(MLPIPController *pip, NSString *reason) {
 %hook MLPIPControllerImpl
 - (void)startPictureInPictureWithPaused:(BOOL)paused {
     gYTLPipController = self;
-    ytlPipEvent([NSString stringWithFormat:@"start(inApp) paused=%d possible=%d active=%d", paused, [self pictureInPicturePossible], [self pictureInPictureActive]]);
+    YTLLogD(YTLCatPiP, @"start(inApp) paused=%d possible=%d active=%d", paused, [self pictureInPicturePossible], [self pictureInPictureActive]);
     %orig;
 }
-- (void)stopPictureInPicture               { gYTLPipController = self; ytlPipEvent([NSString stringWithFormat:@"stop (active=%d) pip=%p", [self pictureInPictureActive], (void *)self]); %orig; }
-- (void)activatePiPController              { gYTLPipController = self; ytlPipEvent([NSString stringWithFormat:@"activate (possible=%d) pip=%p", [self pictureInPicturePossible], (void *)self]); %orig; }
-- (void)deactivatePiPController            { gYTLPipController = self; ytlPipEvent([NSString stringWithFormat:@"deactivate pip=%p", (void *)self]); %orig; }
-- (void)renderingViewWillRecreateDisplayLayer { ytlPipEvent([NSString stringWithFormat:@"recreateDisplayLayer pip=%p", (void *)self]); %orig; ytlPipRearm(self, @"recreateDisplayLayer"); }
+- (void)stopPictureInPicture               { gYTLPipController = self; YTLLogD(YTLCatPiP, @"stop (active=%d) pip=%p", [self pictureInPictureActive], (void *)self); %orig; }
+- (void)activatePiPController              { gYTLPipController = self; YTLLogD(YTLCatPiP, @"activate (possible=%d) pip=%p", [self pictureInPicturePossible], (void *)self); %orig; }
+- (void)deactivatePiPController            { gYTLPipController = self; YTLLogD(YTLCatPiP, @"deactivate pip=%p", (void *)self); %orig; }
+- (void)renderingViewWillRecreateDisplayLayer { YTLLogD(YTLCatPiP, @"recreateDisplayLayer pip=%p", (void *)self); %orig; ytlPipRearm(self, @"recreateDisplayLayer"); }
 // willStart/didStart/didStop are the ONLY callbacks that identify the controller presenting PiP,
 // which is why gYTLPipLive is maintained here and nowhere else. Clearing it on failedToStart
 // matters as much as setting it: willStart fires first, so a failed start would otherwise leave a
 // stale "owner" behind and block every later re-arm.
-- (void)pictureInPictureControllerWillStartPictureInPicture:(id)c { gYTLPipLive = self; ytlPipEvent([NSString stringWithFormat:@"willStart possible=%d pip=%p %@", [self pictureInPicturePossible], (void *)self, ytlPipLayerHealth(self)]); %orig; }
-- (void)pictureInPictureControllerDidStartPictureInPicture:(id)c { gYTLPipLive = self; ytlPipEvent([NSString stringWithFormat:@"didStart pip=%p %@", (void *)self, ytlPipLayerState(self)]); ytlPipWatchStart(self); %orig; }
-- (void)pictureInPictureControllerDidStopPictureInPicture:(id)c  { if (gYTLPipLive == self) gYTLPipLive = nil; ytlPipWatchStop(@"didStop"); ytlPipEvent([NSString stringWithFormat:@"didStop (possible=%d) pip=%p", [self pictureInPicturePossible], (void *)self]); %orig; }
-- (void)pictureInPictureController:(id)c failedToStartPictureInPictureWithError:(id)error { if (gYTLPipLive == self) gYTLPipLive = nil; ytlPipWatchStop(@"failed"); ytlPipEvent([NSString stringWithFormat:@"FAILED %@ pip=%p", error, (void *)self]); %orig; }
-- (void)pictureInPictureControllerWillStopPictureInPicture:(id)c { ytlPipEvent(@"willStop"); %orig; }
+- (void)pictureInPictureControllerWillStartPictureInPicture:(id)c { gYTLPipLive = self; YTLLogD(YTLCatPiP, @"willStart possible=%d pip=%p %@", [self pictureInPicturePossible], (void *)self, ytlPipLayerHealth(self)); %orig; }
+- (void)pictureInPictureControllerDidStartPictureInPicture:(id)c { gYTLPipLive = self; YTLLogI(YTLCatPiP, @"didStart pip=%p %@", (void *)self, ytlPipLayerState(self)); ytlPipWatchStart(self); %orig; }
+- (void)pictureInPictureControllerDidStopPictureInPicture:(id)c  { if (gYTLPipLive == self) gYTLPipLive = nil; ytlPipWatchStop(@"didStop"); YTLLogI(YTLCatPiP, @"didStop (possible=%d) pip=%p", [self pictureInPicturePossible], (void *)self); %orig; }
+- (void)pictureInPictureController:(id)c failedToStartPictureInPictureWithError:(id)error { if (gYTLPipLive == self) gYTLPipLive = nil; ytlPipWatchStop(@"failed"); YTLLogE(YTLCatPiP, @"FAILED %@ pip=%p", error, (void *)self); %orig; }
+- (void)pictureInPictureControllerWillStopPictureInPicture:(id)c { YTLLogD(YTLCatPiP, @"willStop"); %orig; }
 - (void)pictureInPictureController:(id)c restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:(id)handler {
-    ytlPipEvent([NSString stringWithFormat:@"restoreUI (possible=%d)", [self pictureInPicturePossible]]); %orig;
+    YTLLogD(YTLCatPiP, @"restoreUI (possible=%d)", [self pictureInPicturePossible]); %orig;
 }
 %end
 
@@ -529,7 +526,10 @@ static void ytlPipRearm(MLPIPController *pip, NSString *reason) {
 // paths (AVPlayer via MLAVPIPPlayerLayerView, and the HAM sample-buffer view) plus the AVKit
 // controller; every field below was confirmed by class-dump on 21.36.6. Read through
 // ytlSafeValueForKey so a renamed ivar degrades to "-" instead of aborting the app.
-static NSString *ytlPipLayerState(MLPIPController *pip) {
+// __unused: its only caller is a Debug-level log line, which compiles to nothing in release,
+// making this "unused" there and nowhere else (AGENTS.md section 9). It is genuinely used in
+// any build that can emit Debug, so deleting it would cost the diagnostic.
+__attribute__((unused)) static NSString *ytlPipLayerState(MLPIPController *pip) {
     if (!pip) return @"(no controller)";
     id av   = ytlSafeValueForKey(pip, @"AVPlayerView", @"pipDiagLog", YTL_SITE);
     id ham  = ytlSafeValueForKey(pip, @"HAMPlayerView", @"pipDiagLog", YTL_SITE);
@@ -648,20 +648,26 @@ static void ytlPipWatchSchedule(uint32_t gen) {
 static void ytlPipWatchFire(uint32_t gen) {
     if (gen != gYTLPipWatchGen) return;               // a newer session owns the watch
     MLPIPController *s = gYTLPipWatchTarget;
-    if (!s) { ytlPipEvent(@"watch: controller deallocated"); return; }
+    if (!s) { YTLLogW(YTLCatPiP, @"watch: controller deallocated"); return; }
     @try {
-        if (![s pictureInPictureActive]) { ytlPipEvent(@"watch: PiP no longer active -- stopping"); return; }
+        if (![s pictureInPictureActive]) { YTLLogD(YTLCatPiP, @"watch: PiP no longer active -- stopping"); return; }
         gYTLPipWatchN++;
         NSString *sig = ytlPipLayerHealth(s);
-        double age = [NSDate timeIntervalSinceReferenceDate] - gYTLPipWatchT0;
+        // `age` is computed inline rather than hoisted: it feeds only log lines, and Trace/Debug
+        // compile to nothing in release, which makes a hoisted local "set but not used" and fails
+        // -Werror -- in release ONLY, so a debug build gives no warning. See AGENTS.md section 9.
+        // The branches are mutually exclusive, so at most one subtraction runs.
         if (!gYTLPipWatchPrev) {
-            ytlPipEvent([NSString stringWithFormat:@"watch t+%.0fs first   %@", age, sig]);
+            YTLLogT(YTLCatPiP, @"watch t+%.0fs first   %@",
+                    [NSDate timeIntervalSinceReferenceDate] - gYTLPipWatchT0, sig);
             gYTLPipWatchPrev = sig;
         } else if (![sig isEqualToString:gYTLPipWatchPrev]) {
-            ytlPipEvent([NSString stringWithFormat:@"watch t+%.0fs CHANGED %@", age, sig]);
+            YTLLogD(YTLCatPiP, @"watch t+%.0fs CHANGED %@",
+                    [NSDate timeIntervalSinceReferenceDate] - gYTLPipWatchT0, sig);
             gYTLPipWatchPrev = sig;
         } else if (gYTLPipWatchN % 15 == 0) {         // heartbeat every 15 TICKS (>=30s, more when throttled) so a silent log still proves the watch ran
-            ytlPipEvent([NSString stringWithFormat:@"watch t+%.0fs steady  %@", age, sig]);
+            YTLLogT(YTLCatPiP, @"watch t+%.0fs steady  %@",
+                    [NSDate timeIntervalSinceReferenceDate] - gYTLPipWatchT0, sig);
         }
     } @catch (__unused id e) {}
     ytlPipWatchSchedule(gen);
@@ -683,16 +689,23 @@ static void ytlPipWatchStart(MLPIPController *pip) {
     // Sniffing the formatted string keeps ONE reader of the ivar; re-reading it here could
     // legitimately return a different value and make the verdict disagree with the line it prints.
     BOOL degraded = [gYTLPipWatchPrev containsString:@"hamReady=0"];
-    ytlPipEvent([NSString stringWithFormat:@"watch t+0s  %@ %@",
-                 degraded ? @"DEGRADED-START -- layer not ready, expect a frozen/black window" : @"start  ",
-                 gYTLPipWatchPrev]);
+    // Split by level deliberately. DEGRADED-START is THE detector for the frozen/black PiP -- it
+    // is the one line that has ever caught that bug, and the bug was a release-only intermittent
+    // no debug build reproduced. Warn compiles into release and is runtime-gated on logLevel, so
+    // a shipped build can still capture it; Debug would compile the detector out of every build a
+    // user actually runs. A healthy start is routine and stays Debug.
+    if (degraded)
+        YTLLogW(YTLCatPiP, @"watch t+0s  DEGRADED-START -- layer not ready, expect a frozen/black window %@",
+                gYTLPipWatchPrev);
+    else
+        YTLLogD(YTLCatPiP, @"watch t+0s  start   %@", gYTLPipWatchPrev);
     ytlPipWatchSchedule(++gYTLPipWatchGen);
 }
 
 static void ytlPipWatchStop(NSString *why) {
     if (!gYTLPipWatchTarget) return;
-    ytlPipEvent([NSString stringWithFormat:@"watch: stopped (%@) after %lu samples / %.0fs", why,
-                 (unsigned long)gYTLPipWatchN, [NSDate timeIntervalSinceReferenceDate] - gYTLPipWatchT0]);
+    YTLLogD(YTLCatPiP, @"watch: stopped (%@) after %lu samples / %.0fs", why,
+                 (unsigned long)gYTLPipWatchN, [NSDate timeIntervalSinceReferenceDate] - gYTLPipWatchT0);
     gYTLPipWatchGen++;                                 // invalidates any in-flight dispatch_after
     gYTLPipWatchTarget = nil;
     gYTLPipWatchPrev = nil;
@@ -712,19 +725,19 @@ static void ytlPipWatchStop(NSString *why) {
 // then background the app however you like and watch the log.
 static void ytlStartPiPNow(void) {
     MLPIPController *pip = gYTLPipLive ?: gYTLPipController;
-    if (!pip) { ytlPipEvent(@"pip-now: no controller (play a video first)"); return; }
+    if (!pip) { YTLLogW(YTLCatPiP, @"pip-now: no controller (play a video first)"); return; }
     @try {
-        ytlPipEvent([NSString stringWithFormat:@"pip-now: requesting (possible=%d active=%d pip=%p) %@",
+        YTLLogD(YTLCatPiP, @"pip-now: requesting (possible=%d active=%d pip=%p) %@",
                      [pip pictureInPicturePossible], [pip pictureInPictureActive],
-                     (void *)pip, ytlPipLayerState(pip)]);
+                     (void *)pip, ytlPipLayerState(pip));
         // activatePiPController is what the layer needs before a start can take; it is a no-op
         // when PiP is already possible, which is exactly how the re-arm uses it too.
         if (![pip pictureInPicturePossible]) [pip activatePiPController];
         [pip startPictureInPictureWithPaused:NO];
-        ytlPipEvent([NSString stringWithFormat:@"pip-now: requested (possible=%d active=%d)",
-                     [pip pictureInPicturePossible], [pip pictureInPictureActive]]);
+        YTLLogD(YTLCatPiP, @"pip-now: requested (possible=%d active=%d)",
+                     [pip pictureInPicturePossible], [pip pictureInPictureActive]);
     } @catch (__unused id e) {
-        ytlPipEvent(@"pip-now: threw");
+        YTLLogE(YTLCatPiP, @"pip-now: threw");
     }
 }
 
@@ -1558,55 +1571,6 @@ static BOOL ytlVideoIsActive(void) {
 }
 
 // Persistent PiP event log (the MLPIPController hooks + %ctor lifecycle observers route here).
-// Appends verbose, timestamped, video-ID-stamped lines to Documents/YTL_PIP_LOG_NAME when the
-// `pipDiagLog` toggle is on. Serial-queued, tail-capped at ~256KB. (It does NOT os_log -- an
-// earlier version of this comment claimed it did, which sent a PiP investigation looking for
-// stream output that was never emitted. The YTL_NOTE below is the only ungated channel.)
-// Exported/cleared from Advanced settings so the intermittent PiP re-entry bug can be captured
-// without a computer: paste the file and the sequence tells the story.
-static NSString *ytlPipLogPath(void) {
-    return [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject
-            stringByAppendingPathComponent:YTL_PIP_LOG_NAME];
-}
-static void ytlPipEvent(NSString *event) {
-    // Mirror every PiP event into the flag-diag report BEFORE the pipDiagLog gate. The sweep
-    // harness pulls that one file, so PiP events land on the same timeline as FLAGREAD/FLAGRISK.
-    // Without this, a sweep sees nothing from the whole PiP region unless the user happened to
-    // flip `pipDiagLog` first -- and correlating two logs on two clocks is guesswork. Compiles
-    // to nothing in release (YTL_NOTE is a no-op without YTL_FLAG_DEBUG): zero shipped bytes.
-    YTL_NOTE(@"PIP %@", event);
-    if (!ytlBool(@"pipDiagLog")) return;   // gated: the exportable FILE is opt-in; the note is not
-    NSString *vid = gYTLLastActiveVID ?: @"-";
-    NSDate *now = [NSDate date];
-    static dispatch_queue_t q; static NSDateFormatter *df; static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        q = dispatch_queue_create("com.dvntm.ytlite.piplog", DISPATCH_QUEUE_SERIAL);
-        df = [NSDateFormatter new];
-        df.dateFormat = @"MM-dd HH:mm:ss.SSS";
-    });
-    dispatch_async(q, ^{
-        // "lastvid", not "vid": this is gYTLLastActiveVID -- the last video the PLAYER reported
-        // active -- and it has nothing to do with which PiP controller a line is about. Stamped
-        // "vid=" it reads like controller identity and misleads every analysis of this log (it
-        // misled one). Controller identity is the pip=/live=/target= pointers.
-        NSString *line = [NSString stringWithFormat:@"%@  %@  [lastvid=%@]\n", [df stringFromDate:now], event, vid];
-        NSString *path = ytlPipLogPath();
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-        if (!fh) { [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]; return; }
-        @try { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; }
-        @catch (__unused id e) {}
-        [fh closeFile];
-        // Tail-cap so a full day of use can't grow it unbounded.
-        NSNumber *size = [fm attributesOfItemAtPath:path error:nil][NSFileSize];
-        if (size.unsignedLongLongValue > 256 * 1024) {
-            NSData *d = [NSData dataWithContentsOfFile:path];
-            if (d.length > 128 * 1024)
-                [[d subdataWithRange:NSMakeRange(d.length - 128 * 1024, 128 * 1024)] writeToFile:path atomically:YES];
-        }
-    });
-}
-
 // Play a video by ID. This used to just open vnd.youtube://ID -- clean, but it DIED in
 // the background: iOS won't let a backgrounded app open a URL, so with the screen off the
 // queue just stopped. So now we fire YouTube's OWN watch-navigation command up the responder
@@ -5739,16 +5703,17 @@ static NSURL *newCoverURL(NSURL *originalURL) {
         // NOT followed by a `didStart` = PiP failed to auto-start despite being possible -- the
         // residual failure (re-arming possible isn't enough). possible=0 here = the fix didn't
         // re-arm in time (a race). This is the line that pins a real failure.
-        MLPIPController *pip = gYTLPipController;
-        MLPIPController *live = gYTLPipLive;
         // Report BOTH handles. If these ever disagree while PiP is up, the re-arm was aiming at the
         // wrong object -- that disagreement is the whole reason the pointers are logged.
-        ytlPipEvent([NSString stringWithFormat:@"════ APP → background ════ (possible=%d active=%d) touched=%p live=%p",
-                     pip ? [pip pictureInPicturePossible] : -1, pip ? [pip pictureInPictureActive] : -1,
-                     (void *)pip, (void *)live]);
+        // Read the globals inline: locals here would be "set but not used" in release, where Info
+        // compiles to nothing (AGENTS.md section 9).
+        YTLLogI(YTLCatPiP, @"════ APP → background ════ (possible=%d active=%d) touched=%p live=%p",
+                gYTLPipController ? [gYTLPipController pictureInPicturePossible] : -1,
+                gYTLPipController ? [gYTLPipController pictureInPictureActive] : -1,
+                (void *)gYTLPipController, (void *)gYTLPipLive);
     }];
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
-        ytlPipEvent([NSString stringWithFormat:@"════ APP → foreground ════ (LibreYT %@)", @(OS_STRINGIFY(TWEAK_VERSION))]);
+        YTLLogI(YTLCatPiP, @"════ APP → foreground ════ (LibreYT %@)", @(OS_STRINGIFY(TWEAK_VERSION)));
         ytlPipRearm(gYTLPipController, @"app-foreground");   // automate the "return to the app" recovery: re-arm if stuck
     }];
 

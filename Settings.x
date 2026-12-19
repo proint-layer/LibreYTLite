@@ -570,29 +570,13 @@ static NSString *GetCacheSize() {
                 // layer readies). Re-arms YouTube's own controller once it's ready.
                 [self switchWithTitle:@"PipReentryFix" key:@"pipReentryFix"],
 
-                // PiP diagnostic log: capture the intermittent Picture-in-Picture re-entry bug
-                // untethered. Toggle records PiP + app lifecycle events to a file; Export opens the
-                // share sheet with it (save to Files / AirDrop / copy → paste in chat); Clear wipes it.
+                // PiP diagnostics: this no longer owns a file of its own. PiP events go to the
+                // unified log like everything else, so Export/Clear below cover them and the two
+                // PiP-specific rows that used to live here are gone. The switch still earns its
+                // place: it gates the layer-health WATCHDOG, which samples state PiP would not
+                // otherwise report. That is evidence bought with work the normal path skips, so it
+                // stays opt-in at runtime rather than behind a compile flag.
                 [self switchWithTitle:@"PipDiagLog" key:@"pipDiagLog"],
-                [%c(YTSettingsSectionItem) itemWithTitle:LOC(@"ExportPipLog") titleDescription:nil accessibilityIdentifier:@"YTLiteSectionItem" detailTextBlock:nil selectBlock:^BOOL (YTSettingsCell *cell, NSUInteger arg1) {
-                    NSString *path = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:YTL_PIP_LOG_NAME];
-                    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
-                        [[%c(YTToastResponderEvent) eventWithMessage:LOC(@"PipLogEmpty") firstResponder:[self parentResponder]] send];
-                        return NO;
-                    }
-                    UIActivityViewController *share = [[UIActivityViewController alloc] initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
-                    share.popoverPresentationController.sourceView = cell;      // iPad anchor
-                    share.popoverPresentationController.sourceRect = cell.bounds;
-                    [[%c(YTUIUtils) topViewControllerForPresenting] presentViewController:share animated:YES completion:nil];
-                    return NO;
-                }],
-                [%c(YTSettingsSectionItem) itemWithTitle:LOC(@"ClearPipLog") titleDescription:nil accessibilityIdentifier:@"YTLiteSectionItem" detailTextBlock:nil selectBlock:^BOOL (YTSettingsCell *cell, NSUInteger arg1) {
-                    NSString *path = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject stringByAppendingPathComponent:YTL_PIP_LOG_NAME];
-                    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-                    [[%c(YTToastResponderEvent) eventWithMessage:LOC(@"Done") firstResponder:[self parentResponder]] send];
-                    return YES;
-                }],
-
                 // ---- Diagnostics (Utils/YTLLog.{h,m}, contract in AGENTS.md section 9) ----
                 // The level is a RUNTIME gate on top of the compile-time floor, which is the whole
                 // point: a release build has Error and Warn compiled in but switched off, so a bug
