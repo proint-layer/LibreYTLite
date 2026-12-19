@@ -241,6 +241,8 @@ static void ytlDumpRawImageURLs(NSString *s) {
 // Defined with the gallery code far below; declared here because the post-capture hooks above
 // need it and moving it would drag its whole neighbourhood with it.
 static BOOL ytlDescIsPost(NSString *desc);
+static BOOL ytlDescIsComment(NSString *desc);
+static BOOL ytlIsCommentLabelIdentifier(NSString *ident);
 
 static void ytlScanAndCacheImages(NSData *data) {
     if (data.length == 0 || data.length > 600000) return;
@@ -4174,7 +4176,7 @@ static void genImageFromLayer(CALayer *layer, UIColor *backgroundColor, void (^c
 - (void)setFrame:(CGRect)frame { YTLFIRE("ASDisplayNode", "setFrame:");
     %orig;
 
-    if (ytlBool(@"commentManager") && [ytlSafeValueForKey(self, @"_accessibilityIdentifier", @"commentManager", YTL_SITE) isEqualToString:@"id.comment.content.label"]) {
+    if (ytlBool(@"commentManager") && ytlIsCommentLabelIdentifier(ytlSafeValueForKey(self, @"_accessibilityIdentifier", @"commentManager", YTL_SITE))) {
         if ([self isKindOfClass:NSClassFromString(@"ASTextNode")]) {
             ASTextNode *textNode = (ASTextNode *)self;
 
@@ -4185,7 +4187,7 @@ static void genImageFromLayer(CALayer *layer, UIColor *backgroundColor, void (^c
 
             NSMutableArray *allObjects = self.supernodes.allObjects;
             for (ELMContainerNode *containerNode in allObjects) {
-                if ([containerNode.description containsString:@"id.ui.comment_cell"] && comment) {
+                if (ytlDescIsComment(containerNode.description) && comment) {
                     containerNode.copiedComment = comment;
                     break;
                 }
@@ -4997,12 +4999,74 @@ static void ytlPresentGallery(NSURL *tapped, UIViewController *host) {
 // "backstage"). YouTube added an outer "id.ui.backstage.post" wrapper alongside the older
 // "id.ui.backstage.original_post"; the identifier is printed as "…post>"/"…original_post>"
 // in the node description, so we match with the trailing '>' to exclude the "…post_*" buttons.
+// DRIFT ALARM for EML/server identifiers.
+//
+// The expensive failure is always the same shape: a matcher quietly stops matching and the
+// feature dies in silence, because we only ever log the SUCCESS path. "Copy post text" was dead
+// for a whole YouTube release that way, and the only instrument that ever reported it was a
+// human saying it did not work.
+//
+// So: when something is clearly OF THE FAMILY we care about (its description mentions
+// "backstage", "comment_cell", ...) but none of our specific fragments matched, that is drift,
+// and we say so AT WARN -- the level section 9 reserves for exactly this, and the level that
+// survives into release. Crucially we log the REAL description, so the next spelling is handed
+// to us instead of guessed at; adding it is then a one-line change.
+//
+// Deduped per distinct identifier, because this sits on a feed path that runs per cell per
+// scroll. Gated on the runtime log level and NOT on a compile flag, so a shipped build can be
+// swept by raising logLevel (section 9: the PiP freeze was only ever caught that way).
+static void ytlDriftWarn(NSString *family, NSString *desc, NSString *where) {
+    if (!ytlLogEnabled(YTLLogLevelWarn, YTLCatPost)) return;
+    static NSMutableSet<NSString *> *seen;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ seen = [NSMutableSet set]; });
+    // The description carries pointers and geometry that differ per instance; key on the
+    // identifier-looking fragment only, or every cell logs as "new".
+    NSRange r = [desc rangeOfString:@"id.[a-z0-9_.]+" options:NSRegularExpressionSearch];
+    NSString *key = r.location == NSNotFound ? family : [desc substringWithRange:r];
+    @synchronized (seen) {
+        if ([seen containsObject:key]) return;
+        [seen addObject:key];
+    }
+    YTLLogW(YTLCatPost, @"DRIFT %@: '%@' looks like %@ but no fragment matched -- identifier is now "
+                        @"'%@'; add it to the matcher", where, key, family, key);
+}
+
+// Comment-side equivalents of ytlDescIsPost. Same reasoning, same alarm: these identifiers are
+// server-delivered and WILL drift, and a silent non-match is how a feature dies unnoticed.
+static BOOL ytlDescIsComment(NSString *desc) {
+    if (!desc) return NO;
+    BOOL hit = [desc containsString:@"id.ui.comment_cell"] ||
+               [desc containsString:@"comment_thread"] ||
+               [desc containsString:@"id.ui.comment."];
+    if (!hit && [desc containsString:@"comment"] && ![desc containsString:@"comment_button"])
+        ytlDriftWarn(@"a comment cell", desc, @"ytlDescIsComment");
+    return hit;
+}
+
+// The text label INSIDE a comment. Exact equality on one spelling was the old test.
+static BOOL ytlIsCommentLabelIdentifier(NSString *ident) {
+    if (!ident) return NO;
+    BOOL hit = [ident isEqualToString:@"id.comment.content.label"] ||
+               [ident hasPrefix:@"id.comment.content"] ||
+               [ident hasPrefix:@"id.ui.comment.content"];
+    if (!hit && [ident containsString:@"comment"] && [ident containsString:@"label"])
+        ytlDriftWarn(@"the comment text label", ident, @"ytlIsCommentLabelIdentifier");
+    return hit;
+}
+
 static BOOL ytlDescIsPost(NSString *desc) {
     if (!desc) return NO;
-    return [desc containsString:@"id.ui.backstage.post>"] ||
-           [desc containsString:@"id.ui.backstage.original_post>"] ||
-           [desc containsString:@"post_base_wrapper"] ||
-           [desc containsString:@"sharedpost"];
+    BOOL hit = [desc containsString:@"id.ui.backstage.post>"] ||
+               [desc containsString:@"id.ui.backstage.original_post>"] ||
+               [desc containsString:@"post_base_wrapper"] ||
+               [desc containsString:@"sharedpost"];
+    // Family signal deliberately looser than the test above: anything backstage-ish that we
+    // then failed to recognise is the exact event worth hearing about. The "post_" guard keeps
+    // the action buttons (post_menu_button, ...) from crying drift -- they are MEANT not to match.
+    if (!hit && [desc containsString:@"backstage"] && ![desc containsString:@"backstage.post_"])
+        ytlDriftWarn(@"a post container", desc, @"ytlDescIsPost");
+    return hit;
 }
 
 // -- POST: inject image actions into the native ⋯ menu (companion to the long-press) ----------
