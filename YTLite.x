@@ -97,7 +97,9 @@ static BOOL ytlStringHasPostImageMarker(NSString *s) {
 // We cannot log what we failed to recognise -- by definition we did not recognise it. What we can
 // observe is the shape of our own answers over a window: a list that matched NOTHING is a list
 // that has stopped working, and fragments that have never once fired in a whole session are
-// probably already dead and worth re-deriving from the binary (§7).
+// probably already dead. Re-derive them from a live description, NOT from a binary dump: these
+// identifiers are delivered in the server's response, and most of them cannot be grepped out of
+// the app binary at all even while they are matching perfectly well (§7).
 //
 // The gate is checked first so the counters stay completely cold -- not just unprinted -- when
 // nobody has asked. These sit on per-element paths.
@@ -894,10 +896,14 @@ static void ytlStartPiPNow(void) {
 // is the headline feature, and a sweep of the SHIPPED build could say nothing at all about it.
 // It is Warn/Debug through YTLLog now, so it ships -- the counters only start moving when
 // someone raises the log level (see isAdElementRenderer for what that costs).
-static void ytlAdHeuristicNote(BOOL structHit, NSInteger stringIdx, NSArray *adStrings) {
+static void ytlAdHeuristicNote(BOOL structHit, NSInteger stringIdx, NSArray *adStrings,
+                               NSString *desc) {
     static NSUInteger examined, total, nStruct, nString, nBoth;
     static uint32_t fired;                       // bit i = adStrings[i] has matched at least once
+    static NSMutableSet<NSString *> *missed;     // identifiers on confirmed ads the list didn't catch
+    static dispatch_once_t missedOnce;
     if (!ytlLogEnabled(YTLLogLevelWarn, YTLCatAds)) return;
+    dispatch_once(&missedOnce, ^{ missed = [NSMutableSet set]; });
 
     // Count every element we LOOKED at, not just the ones we called an ad. The first version
     // returned early here on a non-ad, and that blind spot cost a whole sweep: a run that
@@ -906,7 +912,18 @@ static void ytlAdHeuristicNote(BOOL structHit, NSInteger stringIdx, NSArray *adS
     examined++;
     if (structHit || stringIdx >= 0) {
         total++;
-        if (structHit && stringIdx < 0) nStruct++;
+        if (structHit && stringIdx < 0) {
+            nStruct++;
+            // The app says "ad", we did not. Keep the spelling. This is the ONLY place the
+            // replacement identifier is ever visible: it is server-delivered, so there is no
+            // dump to go and look it up in (see the message below). Bounded and locked -- the
+            // counters above race harmlessly, but a set mutated while another thread enumerates
+            // it does not, and this sits on a per-element feed path.
+            @synchronized (missed) {
+                NSString *tok = missed.count < 12 ? ytlIdentifierToken(desc) : nil;
+                if (tok) [missed addObject:tok];
+            }
+        }
         else if (!structHit && stringIdx >= 0) nString++;
         else nBoth++;
         if (stringIdx >= 0 && stringIdx < 32) fired |= (1u << stringIdx);
@@ -917,7 +934,10 @@ static void ytlAdHeuristicNote(BOOL structHit, NSInteger stringIdx, NSArray *adS
     if (total == 0) {
         YTLLogW(YTLCatAds, @"ad heuristic: examined %lu elements and recognised ZERO ads -- "
                            @"BOTH detectors are silent (structural hasAdLoggingData and the "
-                           @"identifier list). Re-derive from the binary (AGENTS.md section 7) [%@]",
+                           @"identifier list). Do NOT go looking for these in the binary: they "
+                           @"are server-delivered and nearly all of them are absent from it even "
+                           @"while they work (AGENTS.md section 7). Capture a live element "
+                           @"description instead [%@]",
                 (unsigned long)examined, [adStrings componentsJoinedByString:@","]);
         return;
     }
@@ -933,12 +953,17 @@ static void ytlAdHeuristicNote(BOOL structHit, NSInteger stringIdx, NSArray *adS
     // The zeros are printed on purpose, and not only for the reader: a variable referenced ONLY
     // by a compiled-out log level is set-but-never-used in release, and -Werror fails the build
     // for it. Every counter a Debug line reads has to appear in a Warn line too, or not exist.
-    if (nString == 0 && nBoth == 0)
+    if (nString == 0 && nBoth == 0) {
+        NSString *seen;
+        @synchronized (missed) { seen = [[missed allObjects] componentsJoinedByString:@","]; }
         YTLLogW(YTLCatAds, @"ad heuristic: %lu/%lu matches structural-only "
-                           @"(stringOnly=%lu both=%lu) -- the identifier list is dead weight, "
-                           @"re-derive it [%@]",
+                           @"(stringOnly=%lu both=%lu) -- the identifier list is dead weight. "
+                           @"Identifiers seen on confirmed ads that it missed: [%@]. Current "
+                           @"list, for replacement: [%@]",
                 (unsigned long)nStruct, (unsigned long)total, (unsigned long)nString,
-                (unsigned long)nBoth, [adStrings componentsJoinedByString:@","]);
+                (unsigned long)nBoth, seen.length ? seen : @"none captured",
+                [adStrings componentsJoinedByString:@","]);
+    }
     else
         YTLLogD(YTLCatAds, @"ad heuristic: %lu ads in %lu elements "
                            @"(structOnly=%lu stringOnly=%lu both=%lu) neverFired=[%@]",
@@ -970,7 +995,7 @@ static BOOL isAdElementRenderer(YTIElementRenderer *elementRenderer) {
     for (NSUInteger i = 0; i < adStrings.count; i++) {
         if ([desc containsString:adStrings[i]]) { hit = (NSInteger)i; break; }
     }
-    ytlAdHeuristicNote(structHit, hit, adStrings);
+    ytlAdHeuristicNote(structHit, hit, adStrings, desc);
     return structHit || hit >= 0;
 }
 
