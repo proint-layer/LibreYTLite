@@ -3635,9 +3635,18 @@ static BOOL findCell(ASNodeController *nodeController, NSArray <NSString *> *ide
         if ([child isKindOfClass:%c(ASNodeController)]) {
             ASDisplayNode *childNode = ((ASNodeController *)child).node; // ELMContainerNode
             NSArray *yogaChildren = childNode.yogaChildren;
+            // Substring, NOT containsObject:. The ELM branch a dozen lines above already
+            // matched this way and this one did not, so the same lookup was forgiving or
+            // brittle depending purely on which kind of child it happened to land on.
+            // Equality against one full server identifier is the thing section 6 says never to
+            // do -- it dies on any wrapper or suffix change, which is exactly how these
+            // identifiers move. All three callers pass one long specific string, so a substring
+            // can only match a strict superset of what equality did.
             for (ASDisplayNode *displayNode in yogaChildren) {
-                if ([identifiers containsObject:displayNode.accessibilityIdentifier])
-                    return YES;
+                NSString *ident = displayNode.accessibilityIdentifier;
+                if (!ident) continue;                       // containsObject: tolerated nil; keep that
+                for (NSString *identifier in identifiers)
+                    if ([ident containsString:identifier]) return YES;
             }
 
             if (findCell(child, identifiers, depth + 1)) return YES;
