@@ -1,6 +1,9 @@
 #import <UIKit/UIKit.h>
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
+// For YTLFIRE: these hooks run at launch on sideloaded builds only, and when they drift the
+// symptom is a broken Google sign-in rather than a crash -- so "did they fire" is worth knowing.
+#import "Utils/YTLLog.h"
 
 #define YT_BUNDLE_ID @"com.google.ios.youtube"
 #define YT_NAME @"YouTube"
@@ -30,41 +33,41 @@ static NSString *accessGroupID() {
 
 // IAmYouTube (https://github.com/PoomSmart/IAmYouTube/)
 %hook YTVersionUtils
-+ (NSString *)appName { return YT_NAME; }
-+ (NSString *)appID { return YT_BUNDLE_ID; }
++ (NSString *)appName { YTLFIRE("YTVersionUtils", "appName"); return YT_NAME; }
++ (NSString *)appID { YTLFIRE("YTVersionUtils", "appID"); return YT_BUNDLE_ID; }
 %end
 
 %hook GCKBUtils
-+ (NSString *)appIdentifier { return YT_BUNDLE_ID; }
++ (NSString *)appIdentifier { YTLFIRE("GCKBUtils", "appIdentifier"); return YT_BUNDLE_ID; }
 %end
 
 %hook GPCDeviceInfo
-+ (NSString *)bundleId { return YT_BUNDLE_ID; }
++ (NSString *)bundleId { YTLFIRE("GPCDeviceInfo", "bundleId"); return YT_BUNDLE_ID; }
 %end
 
 %hook OGLBundle
-+ (NSString *)shortAppName { return YT_NAME; }
++ (NSString *)shortAppName { YTLFIRE("OGLBundle", "shortAppName"); return YT_NAME; }
 %end
 
 %hook GVROverlayView
-+ (NSString *)appName { return YT_NAME; }
++ (NSString *)appName { YTLFIRE("GVROverlayView", "appName"); return YT_NAME; }
 %end
 
 // (Removed dead OGLPhenotypeFlagServiceImpl bundleId hook -- that class is gone on 21.x, and the
 // NSBundle bundle-id hooks below already spoof the identifier.)
 
 %hook APMAEU
-+ (BOOL)isFAS { return YES; }
++ (BOOL)isFAS { YTLFIRE("APMAEU", "isFAS"); return YES; }
 %end
 
 %hook GULAppEnvironmentUtil
-+ (BOOL)isFromAppStore { return YES; }
++ (BOOL)isFromAppStore { YTLFIRE("GULAppEnvironmentUtil", "isFromAppStore"); return YES; }
 %end
 
 // Login source string — Google's SSO stack reports the calling app with this. Present on 21.25.5.
 // (Restored from upstream IAmYouTube; this had drifted out of our copy.)
 %hook SSOClientLogin
-+ (NSString *)defaultSourceString { return YT_BUNDLE_ID; }
++ (NSString *)defaultSourceString { YTLFIRE("SSOClientLogin", "defaultSourceString"); return YT_BUNDLE_ID; }
 %end
 
 // NOTE: upstream IAmYouTube also hooks
@@ -78,7 +81,7 @@ static NSString *accessGroupID() {
 // purely to avoid changing server-sent payloads for no benefit.)
 
 %hook SSOConfiguration
-- (id)initWithClientID:(id)clientID supportedAccountServices:(id)supportedAccountServices {
+- (id)initWithClientID:(id)clientID supportedAccountServices:(id)supportedAccountServices { YTLFIRE("SSOConfiguration", "initWithClientID:supportedAccountServices:");
     self = %orig;
     [self setValue:YT_NAME forKey:@"_shortAppName"];
     [self setValue:YT_BUNDLE_ID forKey:@"_applicationIdentifier"];
@@ -93,16 +96,16 @@ static NSString *accessGroupID() {
 #define isMainBundle() ([self isEqual:NSBundle.mainBundle])
 
 %hook NSBundle
-+ (NSBundle *)bundleWithIdentifier:(NSString *)identifier {
++ (NSBundle *)bundleWithIdentifier:(NSString *)identifier { YTLFIRE("NSBundle", "bundleWithIdentifier:");
     if ([identifier isEqualToString:YT_BUNDLE_ID]) return NSBundle.mainBundle;
     return %orig(identifier);
 }
 
-- (NSString *)bundleIdentifier {
+- (NSString *)bundleIdentifier { YTLFIRE("NSBundle", "bundleIdentifier");
     return isMainBundle() ? YT_BUNDLE_ID : %orig;
 }
 
-- (NSDictionary *)infoDictionary {
+- (NSDictionary *)infoDictionary { YTLFIRE("NSBundle", "infoDictionary");
     NSDictionary *dict = %orig;
     if (!isMainBundle())
         return %orig;
@@ -113,7 +116,7 @@ static NSString *accessGroupID() {
     return info;
 }
 
-- (id)objectForInfoDictionaryKey:(NSString *)key {
+- (id)objectForInfoDictionaryKey:(NSString *)key { YTLFIRE("NSBundle", "objectForInfoDictionaryKey:");
     if (!isMainBundle())
         return %orig;
     if ([key isEqualToString:@"CFBundleIdentifier"])
@@ -126,10 +129,10 @@ static NSString *accessGroupID() {
 
 // Fix login for sideloaded builds (the supported window is YouTube 21.x)
 %hook SSOKeychainHelper
-+ (NSString *)accessGroup {
++ (NSString *)accessGroup { YTLFIRE("SSOKeychainHelper", "accessGroup");
     return accessGroupID();
 }
-+ (NSString *)sharedAccessGroup {
++ (NSString *)sharedAccessGroup { YTLFIRE("SSOKeychainHelper", "sharedAccessGroup");
     return accessGroupID();
 }
 %end
@@ -139,7 +142,7 @@ static NSString *accessGroupID() {
 
 // Fix App Group Directory by moving it to documents directory
 %hook NSFileManager
-- (NSURL *)containerURLForSecurityApplicationGroupIdentifier:(NSString *)groupIdentifier {
+- (NSURL *)containerURLForSecurityApplicationGroupIdentifier:(NSString *)groupIdentifier { YTLFIRE("NSFileManager", "containerURLForSecurityApplicationGroupIdentifier:");
     if (groupIdentifier != nil) {
         NSArray *paths = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask];
         NSURL *documentsURL = [paths lastObject];

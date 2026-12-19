@@ -328,11 +328,11 @@ static void ytlScanAndCacheImages(NSData *data) {
 // A/B impossible: "off" was still us overriding, so there was no way to compare against stock.
 // %orig gives a real control, which is what the black-PiP investigation needs.
 %hook YTIPlayabilityStatus
-- (BOOL)isPlayableInBackground { return ytlBool(@"backgroundPlayback") ? YES : %orig; }
+- (BOOL)isPlayableInBackground { YTLFIRE("YTIPlayabilityStatus", "isPlayableInBackground"); return ytlBool(@"backgroundPlayback") ? YES : %orig; }
 %end
 
 %hook MLVideo
-- (BOOL)playableInBackground { return ytlBool(@"backgroundPlayback") ? YES : %orig; }
+- (BOOL)playableInBackground { YTLFIRE("MLVideo", "playableInBackground"); return ytlBool(@"backgroundPlayback") ? YES : %orig; }
 %end
 
 // PiP re-entry bug diagnostic. YouTube's PiP (MLPIPController, MediaLibrary layer) is inconsistent
@@ -497,25 +497,25 @@ static void ytlPipRearm(MLPIPController *pip, NSString *reason) {
 // renamed MLPIPControllerImpl. Bodies are identical -- keep in sync. Only one of the two class names
 // exists on any given YouTube build, so the other %hook simply no-ops at %init.
 %hook MLPIPControllerImpl
-- (void)startPictureInPictureWithPaused:(BOOL)paused {
+- (void)startPictureInPictureWithPaused:(BOOL)paused { YTLFIRE("MLPIPControllerImpl", "startPictureInPictureWithPaused:");
     gYTLPipController = self;
     YTLLogD(YTLCatPiP, @"start(inApp) paused=%d possible=%d active=%d", paused, [self pictureInPicturePossible], [self pictureInPictureActive]);
     %orig;
 }
-- (void)stopPictureInPicture               { gYTLPipController = self; YTLLogD(YTLCatPiP, @"stop (active=%d) pip=%p", [self pictureInPictureActive], (void *)self); %orig; }
-- (void)activatePiPController              { gYTLPipController = self; YTLLogD(YTLCatPiP, @"activate (possible=%d) pip=%p", [self pictureInPicturePossible], (void *)self); %orig; }
-- (void)deactivatePiPController            { gYTLPipController = self; YTLLogD(YTLCatPiP, @"deactivate pip=%p", (void *)self); %orig; }
-- (void)renderingViewWillRecreateDisplayLayer { YTLLogD(YTLCatPiP, @"recreateDisplayLayer pip=%p", (void *)self); %orig; ytlPipRearm(self, @"recreateDisplayLayer"); }
+- (void)stopPictureInPicture               { YTLFIRE("MLPIPControllerImpl", "stopPictureInPicture"); gYTLPipController = self; YTLLogD(YTLCatPiP, @"stop (active=%d) pip=%p", [self pictureInPictureActive], (void *)self); %orig; }
+- (void)activatePiPController              { YTLFIRE("MLPIPControllerImpl", "activatePiPController"); gYTLPipController = self; YTLLogD(YTLCatPiP, @"activate (possible=%d) pip=%p", [self pictureInPicturePossible], (void *)self); %orig; }
+- (void)deactivatePiPController            { YTLFIRE("MLPIPControllerImpl", "deactivatePiPController"); gYTLPipController = self; YTLLogD(YTLCatPiP, @"deactivate pip=%p", (void *)self); %orig; }
+- (void)renderingViewWillRecreateDisplayLayer { YTLFIRE("MLPIPControllerImpl", "renderingViewWillRecreateDisplayLayer"); YTLLogD(YTLCatPiP, @"recreateDisplayLayer pip=%p", (void *)self); %orig; ytlPipRearm(self, @"recreateDisplayLayer"); }
 // willStart/didStart/didStop are the ONLY callbacks that identify the controller presenting PiP,
 // which is why gYTLPipLive is maintained here and nowhere else. Clearing it on failedToStart
 // matters as much as setting it: willStart fires first, so a failed start would otherwise leave a
 // stale "owner" behind and block every later re-arm.
-- (void)pictureInPictureControllerWillStartPictureInPicture:(id)c { gYTLPipLive = self; YTLLogD(YTLCatPiP, @"willStart possible=%d pip=%p %@", [self pictureInPicturePossible], (void *)self, ytlPipLayerHealth(self)); %orig; }
-- (void)pictureInPictureControllerDidStartPictureInPicture:(id)c { gYTLPipLive = self; YTLLogI(YTLCatPiP, @"didStart pip=%p %@", (void *)self, ytlPipLayerState(self)); ytlPipWatchStart(self); %orig; }
-- (void)pictureInPictureControllerDidStopPictureInPicture:(id)c  { if (gYTLPipLive == self) gYTLPipLive = nil; ytlPipWatchStop(@"didStop"); YTLLogI(YTLCatPiP, @"didStop (possible=%d) pip=%p", [self pictureInPicturePossible], (void *)self); %orig; }
-- (void)pictureInPictureController:(id)c failedToStartPictureInPictureWithError:(id)error { if (gYTLPipLive == self) gYTLPipLive = nil; ytlPipWatchStop(@"failed"); YTLLogE(YTLCatPiP, @"FAILED %@ pip=%p", error, (void *)self); %orig; }
-- (void)pictureInPictureControllerWillStopPictureInPicture:(id)c { YTLLogD(YTLCatPiP, @"willStop"); %orig; }
-- (void)pictureInPictureController:(id)c restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:(id)handler {
+- (void)pictureInPictureControllerWillStartPictureInPicture:(id)c { YTLFIRE("MLPIPControllerImpl", "pictureInPictureControllerWillStartPictureInPicture:"); gYTLPipLive = self; YTLLogD(YTLCatPiP, @"willStart possible=%d pip=%p %@", [self pictureInPicturePossible], (void *)self, ytlPipLayerHealth(self)); %orig; }
+- (void)pictureInPictureControllerDidStartPictureInPicture:(id)c { YTLFIRE("MLPIPControllerImpl", "pictureInPictureControllerDidStartPictureInPicture:"); gYTLPipLive = self; YTLLogI(YTLCatPiP, @"didStart pip=%p %@", (void *)self, ytlPipLayerState(self)); ytlPipWatchStart(self); %orig; }
+- (void)pictureInPictureControllerDidStopPictureInPicture:(id)c  { YTLFIRE("MLPIPControllerImpl", "pictureInPictureControllerDidStopPictureInPicture:"); if (gYTLPipLive == self) gYTLPipLive = nil; ytlPipWatchStop(@"didStop"); YTLLogI(YTLCatPiP, @"didStop (possible=%d) pip=%p", [self pictureInPicturePossible], (void *)self); %orig; }
+- (void)pictureInPictureController:(id)c failedToStartPictureInPictureWithError:(id)error { YTLFIRE("MLPIPControllerImpl", "pictureInPictureController:failedToStartPictureInPictureWithError:"); if (gYTLPipLive == self) gYTLPipLive = nil; ytlPipWatchStop(@"failed"); YTLLogE(YTLCatPiP, @"FAILED %@ pip=%p", error, (void *)self); %orig; }
+- (void)pictureInPictureControllerWillStopPictureInPicture:(id)c { YTLFIRE("MLPIPControllerImpl", "pictureInPictureControllerWillStopPictureInPicture:"); YTLLogD(YTLCatPiP, @"willStop"); %orig; }
+- (void)pictureInPictureController:(id)c restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:(id)handler { YTLFIRE("MLPIPControllerImpl", "pictureInPictureController:restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:");
     YTLLogD(YTLCatPiP, @"restoreUI (possible=%d)", [self pictureInPicturePossible]); %orig;
 }
 %end
@@ -747,10 +747,10 @@ static void ytlStartPiPNow(void) {
 // So empty all three. An empty ad array is always valid; nothing downstream
 // gets upset about it.
 %hook YTIPlayerResponse
-- (BOOL)isMonetized { return ytlBool(@"noAds") ? NO : YES; } // Tell the app the video isn't monetized.
-- (NSMutableArray *)playerAdsArray    { return ytlBool(@"noAds") ? [NSMutableArray array] : %orig; }
-- (NSMutableArray *)adPlacementsArray { return ytlBool(@"noAds") ? [NSMutableArray array] : %orig; } // DAI / bumpers hide here.
-- (NSMutableArray *)adSlotsArray      { return ytlBool(@"noAds") ? [NSMutableArray array] : %orig; } // ...and here too.
+- (BOOL)isMonetized { YTLFIRE("YTIPlayerResponse", "isMonetized"); return ytlBool(@"noAds") ? NO : YES; } // Tell the app the video isn't monetized.
+- (NSMutableArray *)playerAdsArray    { YTLFIRE("YTIPlayerResponse", "playerAdsArray"); return ytlBool(@"noAds") ? [NSMutableArray array] : %orig; }
+- (NSMutableArray *)adPlacementsArray { YTLFIRE("YTIPlayerResponse", "adPlacementsArray"); return ytlBool(@"noAds") ? [NSMutableArray array] : %orig; } // DAI / bumpers hide here.
+- (NSMutableArray *)adSlotsArray      { YTLFIRE("YTIPlayerResponse", "adSlotsArray"); return ytlBool(@"noAds") ? [NSMutableArray array] : %orig; } // ...and here too.
 %end
 
 // REMOVED: five Shorts/Reels ad-slot hooks (YTIReelWatchSequenceAdsConfig, YTIReelItemWatchResponse,
@@ -764,18 +764,18 @@ static void ytlStartPiPNow(void) {
 // Hand back nil and it stops asking about ads with our device in tow.
 // (YT 21.x moved these off YTDataUtils onto YTAdShieldUtils -- both are +class methods.)
 %hook YTAdShieldUtils
-+ (id)spamSignalsDictionary { return ytlBool(@"noAds") ? nil : %orig; }
-+ (id)spamSignalsDictionaryWithoutIDFA { return ytlBool(@"noAds") ? nil : %orig; }
++ (id)spamSignalsDictionary { YTLFIRE("YTAdShieldUtils", "spamSignalsDictionary"); return ytlBool(@"noAds") ? nil : %orig; }
++ (id)spamSignalsDictionaryWithoutIDFA { YTLFIRE("YTAdShieldUtils", "spamSignalsDictionaryWithoutIDFA"); return ytlBool(@"noAds") ? nil : %orig; }
 %end
 
 // These two stamp ad context onto every InnerTube request. Skip %orig and the
 // request goes out clean -- no ad context, so the server has less to serve against.
 %hook YTAdsInnerTubeContextDecorator
-- (void)decorateContext:(id)context { if (!ytlBool(@"noAds")) %orig; }
+- (void)decorateContext:(id)context { YTLFIRE("YTAdsInnerTubeContextDecorator", "decorateContext:"); if (!ytlBool(@"noAds")) %orig; }
 %end
 
 %hook YTAccountScopedAdsInnerTubeContextDecorator
-- (void)decorateContext:(id)context { if (!ytlBool(@"noAds")) %orig; }
+- (void)decorateContext:(id)context { YTLFIRE("YTAccountScopedAdsInnerTubeContextDecorator", "decorateContext:"); if (!ytlBool(@"noAds")) %orig; }
 %end
 
 // (Removed dead YTPlaybackConfig setEnablePlayerAdUIRendering: -- absent on 21.x, and ads are
@@ -789,7 +789,7 @@ static void ytlStartPiPNow(void) {
 // elementData is the raw bytes for one EML feed element. It's called on EVERY
 // nested renderer, not just section roots -- keep that in mind below, it bites.
 %hook YTIElementRenderer
-- (NSData *)elementData {
+- (NSData *)elementData { YTLFIRE("YTIElementRenderer", "elementData");
     NSData *orig = %orig;
 
     // We're already looking at every element's bytes, so this is a free ride:
@@ -1006,13 +1006,13 @@ static NSMutableArray *ytlFilteredSections(NSArray *array) {
 // Hook YTInnerTubeCollectionViewController (parent of YTSectionListViewController) to filter sections
 // at the rendered-state level — safe for ASDK, operates on a copy not the raw proto model
 %hook YTInnerTubeCollectionViewController
-- (void)displaySectionsWithReloadingSectionControllerByRenderer:(id)renderer {
+- (void)displaySectionsWithReloadingSectionControllerByRenderer:(id)renderer { YTLFIRE("YTInnerTubeCollectionViewController", "displaySectionsWithReloadingSectionControllerByRenderer:");
     NSMutableArray *sectionRenderers = ytlSafeValueForKey(self, @"_sectionRenderers", @"feedFilter", YTL_SITE);
     NSMutableArray *filtered = ytlFilteredSections(sectionRenderers);
     if (filtered) ytlSafeSetValue(self, filtered, @"_sectionRenderers", @"feedFilter", YTL_SITE);
     %orig;
 }
-- (void)addSectionsFromArray:(NSArray *)array {
+- (void)addSectionsFromArray:(NSArray *)array { YTLFIRE("YTInnerTubeCollectionViewController", "addSectionsFromArray:");
     NSMutableArray *filtered = ytlFilteredSections(array);
     %orig(filtered ?: array);
 }
@@ -1020,7 +1020,7 @@ static NSMutableArray *ytlFilteredSections(NSArray *array) {
 
 // Remove statement_banner promo views at the view layer (only when noAds is on)
 %hook _ASDisplayView
-- (void)didMoveToWindow {
+- (void)didMoveToWindow { YTLFIRE("_ASDisplayView", "didMoveToWindow");
     %orig;
     if (!ytlBool(@"noAds")) return;
     NSString *identifier = self.accessibilityIdentifier;
@@ -1036,36 +1036,36 @@ static NSMutableArray *ytlFilteredSections(NSArray *array) {
 // NOYTPremium (https://github.com/PoomSmart/NoYTPremium)
 // Alert
 %hook YTCommerceEventGroupHandler
-- (void)addEventHandlers {}
+- (void)addEventHandlers { YTLFIRE("YTCommerceEventGroupHandler", "addEventHandlers");}
 %end
 
 // Full-screen
 %hook YTInterstitialPromoEventGroupHandler
-- (void)addEventHandlers {}
+- (void)addEventHandlers { YTLFIRE("YTInterstitialPromoEventGroupHandler", "addEventHandlers");}
 %end
 
 %hook YTPromosheetEventGroupHandler
-- (void)addEventHandlers {}
+- (void)addEventHandlers { YTLFIRE("YTPromosheetEventGroupHandler", "addEventHandlers");}
 %end
 
 %hook YTPromoThrottleControllerImpl
-- (BOOL)canShowThrottledPromo { return NO; }
-- (BOOL)canShowThrottledPromoWithFrequencyCap:(id)arg1 { return NO; }
-- (BOOL)canShowThrottledPromoWithFrequencyCaps:(id)arg1 { return NO; }
+- (BOOL)canShowThrottledPromo { YTLFIRE("YTPromoThrottleControllerImpl", "canShowThrottledPromo"); return NO; }
+- (BOOL)canShowThrottledPromoWithFrequencyCap:(id)arg1 { YTLFIRE("YTPromoThrottleControllerImpl", "canShowThrottledPromoWithFrequencyCap:"); return NO; }
+- (BOOL)canShowThrottledPromoWithFrequencyCaps:(id)arg1 { YTLFIRE("YTPromoThrottleControllerImpl", "canShowThrottledPromoWithFrequencyCaps:"); return NO; }
 %end
 
 %hook YTIShowFullscreenInterstitialCommand
-- (BOOL)shouldThrottleInterstitial { return YES; }
+- (BOOL)shouldThrottleInterstitial { YTLFIRE("YTIShowFullscreenInterstitialCommand", "shouldThrottleInterstitial"); return YES; }
 %end
 
 // "Try new features" in settings
 %hook YTSettingsSectionItemManager
-- (void)updatePremiumEarlyAccessSectionWithEntry:(id)arg1 {}
+- (void)updatePremiumEarlyAccessSectionWithEntry:(id)arg1 { YTLFIRE("YTSettingsSectionItemManager", "updatePremiumEarlyAccessSectionWithEntry:");}
 %end
 
 // Survey
 %hook YTSurveyController
-- (void)showSurveyWithRenderer:(id)arg1 surveyParentResponder:(id)arg2 {}
+- (void)showSurveyWithRenderer:(id)arg1 surveyParentResponder:(id)arg2 { YTLFIRE("YTSurveyController", "showSurveyWithRenderer:surveyParentResponder:");}
 %end
 
 // ============================================================================
@@ -1076,21 +1076,21 @@ static NSMutableArray *ytlFilteredSections(NSArray *array) {
 // Navbar Stuff
 // Disable Cast
 %hook MDXPlaybackRouteButtonController
-- (BOOL)isPersistentCastIconEnabled { return ytlBool(@"noCast") ? NO : YES; }
-- (void)updateRouteButton:(id)arg1 { if (!ytlBool(@"noCast")) %orig; }
-- (void)updateAllRouteButtons { if (!ytlBool(@"noCast")) %orig; }
+- (BOOL)isPersistentCastIconEnabled { YTLFIRE("MDXPlaybackRouteButtonController", "isPersistentCastIconEnabled"); return ytlBool(@"noCast") ? NO : YES; }
+- (void)updateRouteButton:(id)arg1 { YTLFIRE("MDXPlaybackRouteButtonController", "updateRouteButton:"); if (!ytlBool(@"noCast")) %orig; }
+- (void)updateAllRouteButtons { YTLFIRE("MDXPlaybackRouteButtonController", "updateAllRouteButtons"); if (!ytlBool(@"noCast")) %orig; }
 %end
 
 // YT 21.x moved these settings onto YTSettingsImpl (was YTSettings).
 %hook YTSettingsImpl
-- (void)setDisableMDXDeviceDiscovery:(BOOL)arg1 { %orig(ytlBool(@"noCast")); }
-- (BOOL)areHintsDisabled { return ytlBool(@"noHints") ? YES : NO; }
-- (void)setHintsDisabled:(BOOL)arg1 { ytlBool(@"noHints") ? %orig(YES) : %orig; }
+- (void)setDisableMDXDeviceDiscovery:(BOOL)arg1 { YTLFIRE("YTSettingsImpl", "setDisableMDXDeviceDiscovery:"); %orig(ytlBool(@"noCast")); }
+- (BOOL)areHintsDisabled { YTLFIRE("YTSettingsImpl", "areHintsDisabled"); return ytlBool(@"noHints") ? YES : NO; }
+- (void)setHintsDisabled:(BOOL)arg1 { YTLFIRE("YTSettingsImpl", "setHintsDisabled:"); ytlBool(@"noHints") ? %orig(YES) : %orig; }
 %end
 
 // Hide Navigation Bar Buttons
 %hook YTRightNavigationButtons
-- (void)layoutSubviews {
+- (void)layoutSubviews { YTLFIRE("YTRightNavigationButtons", "layoutSubviews");
     %orig;
 
     if (ytlBool(@"noNotifsButton")) self.notificationButton.hidden = YES;
@@ -1114,17 +1114,17 @@ static NSMutableArray *ytlFilteredSections(NSArray *array) {
 %end
 
 %hook YTSearchViewController
-- (void)viewDidLoad {
+- (void)viewDidLoad { YTLFIRE("YTSearchViewController", "viewDidLoad");
     %orig;
 
     if (ytlBool(@"noVoiceSearchButton")) ytlSafeSetValue(self, @(NO), @"_isVoiceSearchAllowed", @"noVoiceSearchButton", YTL_SITE);
 }
 
-- (void)setSuggestions:(id)arg1 { if (!ytlBool(@"noSearchHistory")) %orig; }
+- (void)setSuggestions:(id)arg1 { YTLFIRE("YTSearchViewController", "setSuggestions:"); if (!ytlBool(@"noSearchHistory")) %orig; }
 %end
 
 %hook YTPersonalizedSuggestionsCacheProvider
-- (id)activeCache { return ytlBool(@"noSearchHistory") ? nil : %orig; }
+- (id)activeCache { YTLFIRE("YTPersonalizedSuggestionsCacheProvider", "activeCache"); return ytlBool(@"noSearchHistory") ? nil : %orig; }
 %end
 
 // ============================================================================
@@ -1135,7 +1135,7 @@ static NSMutableArray *ytlFilteredSections(NSArray *array) {
 
 // Remove Videos Section Under Player
 %hook YTWatchNextResultsViewController
-- (void)setVisibleSections:(NSInteger)arg1 {
+- (void)setVisibleSections:(NSInteger)arg1 { YTLFIRE("YTWatchNextResultsViewController", "setVisibleSections:");
     arg1 = (ytlBool(@"noRelatedWatchNexts")) ? 1 : arg1;
     %orig(arg1);
 }
@@ -1143,11 +1143,11 @@ static NSMutableArray *ytlFilteredSections(NSArray *array) {
 
 %hook YTHeaderView
 // Stick Navigation bar
-- (BOOL)stickyNavHeaderEnabled { return ytlBool(@"stickyNavbar") ? YES : %orig; }
+- (BOOL)stickyNavHeaderEnabled { YTLFIRE("YTHeaderView", "stickyNavHeaderEnabled"); return ytlBool(@"stickyNavbar") ? YES : %orig; }
 
 // Hide YouTube Logo
-- (void)setCustomTitleView:(UIView *)customTitleView { if (!ytlBool(@"noYTLogo")) %orig; }
-- (void)setTitle:(NSString *)title { ytlBool(@"noYTLogo") ? %orig(@"") : %orig; }
+- (void)setCustomTitleView:(UIView *)customTitleView { YTLFIRE("YTHeaderView", "setCustomTitleView:"); if (!ytlBool(@"noYTLogo")) %orig; }
+- (void)setTitle:(NSString *)title { YTLFIRE("YTHeaderView", "setTitle:"); ytlBool(@"noYTLogo") ? %orig(@"") : %orig; }
 %end
 
 #ifdef YTL_DEBUG_BUILD
@@ -1194,7 +1194,7 @@ static NSBundle *ytlInnertubeResourcesBundle(void) {
 }
 
 %hook UIImageView
-- (void)setImage:(UIImage *)image {
+- (void)setImage:(UIImage *)image { YTLFIRE("UIImageView", "setImage:");
     if (!image || !ytlBool(@"premiumYTLogo")) return %orig;
 
     NSString *desc = [image description];
@@ -1225,7 +1225,7 @@ static NSBundle *ytlInnertubeResourcesBundle(void) {
 @end
 
 %hook YTHeaderLogoControllerImpl
-- (void)updateLogoWithImage:(UIImage *)image needsRescaling:(BOOL)rescaling withYoodle:(BOOL)yoodle {
+- (void)updateLogoWithImage:(UIImage *)image needsRescaling:(BOOL)rescaling withYoodle:(BOOL)yoodle { YTLFIRE("YTHeaderLogoControllerImpl", "updateLogoWithImage:needsRescaling:withYoodle:");
 #ifdef YTL_DEBUG_BUILD
     if (image && !yoodle) {
         UIImage *cropped = ytlDebugCropLogo(image);
@@ -1296,7 +1296,7 @@ static NSString *ytlVideoIDFromLibreURL(NSURL *url) {
 - (BOOL)application:(UIApplication *)application continueUserActivity:(NSUserActivity *)activity restorationHandler:(void (^)(NSArray<id<UIUserActivityRestoring>> *))restorationHandler;
 @end
 %hook YTAppDelegate
-- (BOOL)application:(UIApplication *)application openURL:(NSURL *)url sourceApplication:(NSString *)sourceApplication annotation:(id)annotation {
+- (BOOL)application:(UIApplication *)application openURL:(NSURL *)url sourceApplication:(NSString *)sourceApplication annotation:(id)annotation { YTLFIRE("YTAppDelegate", "application:openURL:sourceApplication:annotation:");
     YTLLogD(YTLCatCore, @"openURL(legacy): scheme=%@ url=%@", url.scheme, url.absoluteString);
     if ([url.scheme.lowercaseString isEqualToString:@"libreyt"]) {
         // libreyt://pip -- force-start PiP on the current player. Must be checked BEFORE
@@ -1331,16 +1331,16 @@ static NSString *ytlVideoIDFromLibreURL(NSURL *url) {
 
 // Remove Subbar
 %hook YTMySubsFilterHeaderView
-- (void)setChipFilterView:(id)arg1 { if (!ytlBool(@"noSubbar")) %orig; }
+- (void)setChipFilterView:(id)arg1 { YTLFIRE("YTMySubsFilterHeaderView", "setChipFilterView:"); if (!ytlBool(@"noSubbar")) %orig; }
 %end
 
 %hook YTHeaderContentComboView
-- (void)enableSubheaderBarWithView:(id)arg1 { if (!ytlBool(@"noSubbar")) %orig; }
-- (void)setFeedHeaderScrollMode:(int)arg1 { ytlBool(@"noSubbar") ? %orig(0) : %orig; }
+- (void)enableSubheaderBarWithView:(id)arg1 { YTLFIRE("YTHeaderContentComboView", "enableSubheaderBarWithView:"); if (!ytlBool(@"noSubbar")) %orig; }
+- (void)setFeedHeaderScrollMode:(int)arg1 { YTLFIRE("YTHeaderContentComboView", "setFeedHeaderScrollMode:"); ytlBool(@"noSubbar") ? %orig(0) : %orig; }
 %end
 
 %hook YTChipCloudCell
-- (void)layoutSubviews {
+- (void)layoutSubviews { YTLFIRE("YTChipCloudCell", "layoutSubviews");
     if (self.superview && ytlBool(@"noSubbar")) {
         [self removeFromSuperview];
     } %orig;
@@ -1355,13 +1355,13 @@ static __weak YTPlayerViewController *gYTLPlayer;
 
 %hook YTMainAppControlsOverlayView
 // Hide Autoplay Switch
-- (void)setAutoplaySwitchButtonRenderer:(id)arg1 { if (!ytlBool(@"hideAutoplay")) %orig; }
+- (void)setAutoplaySwitchButtonRenderer:(id)arg1 { YTLFIRE("YTMainAppControlsOverlayView", "setAutoplaySwitchButtonRenderer:"); if (!ytlBool(@"hideAutoplay")) %orig; }
 
 // Hide Subs Button
-- (void)setClosedCaptionsOrSubtitlesButtonAvailable:(BOOL)arg1 { ytlBool(@"hideSubs") ? %orig(NO) : %orig; }
+- (void)setClosedCaptionsOrSubtitlesButtonAvailable:(BOOL)arg1 { YTLFIRE("YTMainAppControlsOverlayView", "setClosedCaptionsOrSubtitlesButtonAvailable:"); ytlBool(@"hideSubs") ? %orig(NO) : %orig; }
 
 // Pause On Overlay
-- (void)setOverlayVisible:(BOOL)visible {
+- (void)setOverlayVisible:(BOOL)visible { YTLFIRE("YTMainAppControlsOverlayView", "setOverlayVisible:");
     %orig;
 
     if (!ytlBool(@"pauseOnOverlay")) return;
@@ -1373,7 +1373,7 @@ static __weak YTPlayerViewController *gYTLPlayer;
 
 // Remove HUD Messages
 %hook YTHUDMessageView
-- (id)initWithMessage:(id)arg1 dismissHandler:(id)arg2 { return ytlBool(@"noHUDMsgs") ? nil : %orig; }
+- (id)initWithMessage:(id)arg1 dismissHandler:(id)arg2 { YTLFIRE("YTHUDMessageView", "initWithMessage:dismissHandler:"); return ytlBool(@"noHUDMsgs") ? nil : %orig; }
 %end
 
 %hook YTColdConfig
@@ -1382,23 +1382,23 @@ static __weak YTPlayerViewController *gYTLPlayer;
 // ============================================================================
 
 // Hide Next & Previous buttons
-- (BOOL)removeNextPaddleForSingletonVideos { return ytlBool(@"hidePrevNext") ? YES : %orig; }
-- (BOOL)removePreviousPaddleForSingletonVideos { return ytlBool(@"hidePrevNext") ? YES : %orig; }
+- (BOOL)removeNextPaddleForSingletonVideos { YTLFIRE("YTColdConfig", "removeNextPaddleForSingletonVideos"); return ytlBool(@"hidePrevNext") ? YES : %orig; }
+- (BOOL)removePreviousPaddleForSingletonVideos { YTLFIRE("YTColdConfig", "removePreviousPaddleForSingletonVideos"); return ytlBool(@"hidePrevNext") ? YES : %orig; }
 // Replace Next & Previous with Fast Forward & Rewind buttons
-- (BOOL)replaceNextPaddleWithFastForwardButtonForSingletonVods { return ytlBool(@"replacePrevNext") ? YES : %orig; }
-- (BOOL)replacePreviousPaddleWithRewindButtonForSingletonVods { return ytlBool(@"replacePrevNext") ? YES : %orig; }
+- (BOOL)replaceNextPaddleWithFastForwardButtonForSingletonVods { YTLFIRE("YTColdConfig", "replaceNextPaddleWithFastForwardButtonForSingletonVods"); return ytlBool(@"replacePrevNext") ? YES : %orig; }
+- (BOOL)replacePreviousPaddleWithRewindButtonForSingletonVods { YTLFIRE("YTColdConfig", "replacePreviousPaddleWithRewindButtonForSingletonVods"); return ytlBool(@"replacePrevNext") ? YES : %orig; }
 // Disable Free Zoom  (21.x renamed the flag: dropped the "GlobalConfig" suffix)
-- (BOOL)videoZoomFreeZoomEnabled { return ytlBool(@"noFreeZoom") ? NO : %orig; }
+- (BOOL)videoZoomFreeZoomEnabled { YTLFIRE("YTColdConfig", "videoZoomFreeZoomEnabled"); return ytlBool(@"noFreeZoom") ? NO : %orig; }
 // Stick Sort Buttons in Comments Section
-- (BOOL)enableHideChipsInTheCommentsHeaderOnScrollIos { return ytlBool(@"stickSortComments") ? NO : %orig; }
+- (BOOL)enableHideChipsInTheCommentsHeaderOnScrollIos { YTLFIRE("YTColdConfig", "enableHideChipsInTheCommentsHeaderOnScrollIos"); return ytlBool(@"stickSortComments") ? NO : %orig; }
 // REMOVED (21.36.6, verified by ipsw class-dump): enableChipsInTheCommentsHeaderIos,
 // shouldUseAppThemeSetting and isLandscapeEngagementPanelSwipeRightToDismissEnabled are not
 // implemented by YTColdConfig any more, so those hooks could never fire. Their toggles
 // (hideSortComments, useSystemTheme) went with them. Don't re-add without checking the dump.
 // Remove Video in Playlist By Swiping To The Right
-- (BOOL)enableSwipeToRemoveInPlaylistWatchEp { return YES; }
+- (BOOL)enableSwipeToRemoveInPlaylistWatchEp { YTLFIRE("YTColdConfig", "enableSwipeToRemoveInPlaylistWatchEp"); return YES; }
 // Enable Old-style Minibar For Playlist Panel
-- (BOOL)queueClientGlobalConfigEnableFloatingPlaylistMinibar { return ytlBool(@"playlistOldMinibar") ? NO : %orig; }
+- (BOOL)queueClientGlobalConfigEnableFloatingPlaylistMinibar { YTLFIRE("YTColdConfig", "queueClientGlobalConfigEnableFloatingPlaylistMinibar"); return ytlBool(@"playlistOldMinibar") ? NO : %orig; }
 %end
 
 // ---- Feed rotation lock -------------------------------------------------------------------
@@ -1440,10 +1440,10 @@ static BOOL ytlRotationLockActive(YTAppViewControllerImpl *appVC) {
 // begun, so the feed visibly flicks to landscape and snaps back. Refusing autorotation up front
 // is what stops the flick. YTAppViewControllerImpl does not implement this itself (class-dump),
 // so there is no %orig to chain -- UIViewController's default is YES, which is what we return.
-- (BOOL)shouldAutorotate {
+- (BOOL)shouldAutorotate { YTLFIRE("YTAppViewControllerImpl", "shouldAutorotate");
     return ytlRotationLockActive(self) ? NO : YES;
 }
-- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { YTLFIRE("YTAppViewControllerImpl", "supportedInterfaceOrientations");
     if (!ytlRotationLockActive(self)) return %orig;
     return UIInterfaceOrientationMaskPortrait;
 }
@@ -2599,7 +2599,7 @@ static void ytlLatchPanel(id panel) {
 // the panel, so without this there is no entry point to test at all. If the push still leaves it
 // empty, this comes out again -- a dead affordance is worse than none.
 %hook YTPlaylistPanelController
-- (BOOL)shouldShowPlaylist {
+- (BOOL)shouldShowPlaylist { YTLFIRE("YTPlaylistPanelController", "shouldShowPlaylist");
     if (ytlBool(@"nativeQueue") && gYTLQueueItemsController
         && [gYTLQueueItemsController respondsToSelector:@selector(count)]
         && [(id<YTLNativeQueueChain>)gYTLQueueItemsController count] > 1)
@@ -2621,7 +2621,7 @@ static void ytlLatchPanel(id panel) {
 
 // The presenter. Latched so there is something real to wire in when YouTube leaves the link nil.
 %hook YTWatchNextResponseViewController
-- (void)viewDidLoad {
+- (void)viewDidLoad { YTLFIRE("YTWatchNextResponseViewController", "viewDidLoad");
     %orig;
     gYTLWatchNextVC = self;
     YTLLogD(YTLCatQueue, @"native-queue: watch-next VC latched");
@@ -2694,12 +2694,12 @@ static void ytlLatchPanel(id panel) {
 // Latch the queue controller itself. It is the object with the public mutation API and the
 // observer list, so holding it is what lets us stop poking its storage directly.
 %hook YTQueueController
-- (id)initWithAccountID:(id)accountID parentResponder:(id)responder {
+- (id)initWithAccountID:(id)accountID parentResponder:(id)responder { YTLFIRE("YTQueueController", "initWithAccountID:parentResponder:");
     id s = %orig;
     if (s) ytlNativeQueueControllerReady(s, @"queue controller latched");
     return s;
 }
-- (id)initWithAccountID:(id)accountID restorableQueueState:(id)state parentResponder:(id)responder {
+- (id)initWithAccountID:(id)accountID restorableQueueState:(id)state parentResponder:(id)responder { YTLFIRE("YTQueueController", "initWithAccountID:restorableQueueState:parentResponder:");
     id s = %orig;
     if (s) ytlNativeQueueControllerReady(s, @"queue controller latched (restorable)");
     return s;
@@ -2744,12 +2744,12 @@ static void ytlLatchPanel(id panel) {
 %end
 
 %hook YTQueueItemsController
-- (id)initWithQueueItems:(id)items {
+- (id)initWithQueueItems:(id)items { YTLFIRE("YTQueueItemsController", "initWithQueueItems:");
     id s = %orig;
     if (s) { ytlNativeQueueAdopt(s); }
     return s;
 }
-- (id)initWithQueueItems:(id)items omitUnplayableItems:(BOOL)omit {
+- (id)initWithQueueItems:(id)items omitUnplayableItems:(BOOL)omit { YTLFIRE("YTQueueItemsController", "initWithQueueItems:omitUnplayableItems:");
     id s = %orig;
     if (s) { ytlNativeQueueAdopt(s); }
     return s;
@@ -2757,12 +2757,12 @@ static void ytlLatchPanel(id panel) {
 %end
 
 %hook YTPlaylistPanelController
-- (id)initWithAccountID:(id)accountID parentResponder:(id)responder {
+- (id)initWithAccountID:(id)accountID parentResponder:(id)responder { YTLFIRE("YTPlaylistPanelController", "initWithAccountID:parentResponder:");
     id s = %orig;
     if (s) ytlLatchPanel(s);
     return s;
 }
-- (id)initWithAccountID:(id)accountID parentResponder:(id)responder queueController:(id)controller {
+- (id)initWithAccountID:(id)accountID parentResponder:(id)responder queueController:(id)controller { YTLFIRE("YTPlaylistPanelController", "initWithAccountID:parentResponder:queueController:");
     id s = %orig;
     if (s) ytlLatchPanel(s);
     return s;
@@ -2775,7 +2775,7 @@ static void ytlLatchPanel(id panel) {
 // three different bugs that all look like "no panel": never called (nothing upstream asked),
 // returned nil (our seed didn't take), or returned a renderer with contents=0 while the queue has
 // items (the conversion itself failed -- the only reading that would be evidence against F2).
-- (id)fullPlaylistPanelRenderer {
+- (id)fullPlaylistPanelRenderer { YTLFIRE("YTPlaylistPanelController", "fullPlaylistPanelRenderer");
     id r = %orig;
 #if YTL_LOG_FLOOR >= YTL_LVL_INFO
     if (ytlBool(@"nativeQueue")) {
@@ -2796,13 +2796,13 @@ static void ytlLatchPanel(id panel) {
 
 %hook YTMainAppControlsOverlayView
 // Reveal + enable the native paddles (singletons hide them by default) so our queue is reachable.
-- (void)setNextButtonHidden:(BOOL)hidden      { %orig(ytlQueuePaddlesActive() ? NO  : hidden);  }
-- (void)setNextButtonEnabled:(BOOL)enabled    { %orig(ytlQueuePaddlesActive() ? YES : enabled); }
-- (void)setPreviousButtonHidden:(BOOL)hidden  { %orig(ytlQueuePaddlesActive() ? NO  : hidden);  }
-- (void)setPreviousButtonEnabled:(BOOL)enabled{ %orig(ytlQueuePaddlesActive() ? YES : enabled); }
+- (void)setNextButtonHidden:(BOOL)hidden      { YTLFIRE("YTMainAppControlsOverlayView", "setNextButtonHidden:"); %orig(ytlQueuePaddlesActive() ? NO  : hidden);  }
+- (void)setNextButtonEnabled:(BOOL)enabled    { YTLFIRE("YTMainAppControlsOverlayView", "setNextButtonEnabled:"); %orig(ytlQueuePaddlesActive() ? YES : enabled); }
+- (void)setPreviousButtonHidden:(BOOL)hidden  { YTLFIRE("YTMainAppControlsOverlayView", "setPreviousButtonHidden:"); %orig(ytlQueuePaddlesActive() ? NO  : hidden);  }
+- (void)setPreviousButtonEnabled:(BOOL)enabled{ YTLFIRE("YTMainAppControlsOverlayView", "setPreviousButtonEnabled:"); %orig(ytlQueuePaddlesActive() ? YES : enabled); }
 // Next paddle -> play the next queued video; Previous paddle -> open the queue viewer. In a real
 // playlist ytlQueuePaddlesActive is NO, so both fall through to YouTube's native navigation.
-- (void)didPressNext:(id)next {
+- (void)didPressNext:(id)next { YTLFIRE("YTMainAppControlsOverlayView", "didPressNext:");
     if (ytlQueuePaddlesActive()) {
         NSString *vid = [[YTLQueueManager shared] dequeue];
         YTLLogI(YTLCatQueue, @"next paddle: playing queued %@ (%lu left)",
@@ -2822,7 +2822,7 @@ static void ytlLatchPanel(id panel) {
         YTLLogD(YTLCatQueue, @"next paddle: queue empty, native navigation");
     %orig;
 }
-- (void)didPressPrevious:(id)previous {
+- (void)didPressPrevious:(id)previous { YTLFIRE("YTMainAppControlsOverlayView", "didPressPrevious:");
     if (ytlQueuePaddlesActive()) {
         YTLLogI(YTLCatQueue, @"prev paddle: opening queue viewer");
         ytlPresentQueueViewer();
@@ -2838,30 +2838,30 @@ static void ytlLatchPanel(id panel) {
 
 // Remove Dark Background in Overlay
 %hook YTMainAppVideoPlayerOverlayView
-- (void)setBackgroundVisible:(BOOL)arg1 isGradientBackground:(BOOL)arg2 { ytlBool(@"noDarkBg") ? %orig(NO, arg2) : %orig; }
+- (void)setBackgroundVisible:(BOOL)arg1 isGradientBackground:(BOOL)arg2 { YTLFIRE("YTMainAppVideoPlayerOverlayView", "setBackgroundVisible:isGradientBackground:"); ytlBool(@"noDarkBg") ? %orig(NO, arg2) : %orig; }
 %end
 
 // No Endscreen Cards
 %hook YTCreatorEndscreenView
-- (void)setHidden:(BOOL)arg1 { ytlBool(@"endScreenCards") ? %orig(YES) : %orig; }
+- (void)setHidden:(BOOL)arg1 { YTLFIRE("YTCreatorEndscreenView", "setHidden:"); ytlBool(@"endScreenCards") ? %orig(YES) : %orig; }
 %end
 
 // Disable Fullscreen Actions
 %hook YTFullscreenActionsView
-- (BOOL)enabled { return ytlBool(@"noFullscreenActions") ? NO : YES; }
-- (void)setEnabled:(BOOL)arg1 { ytlBool(@"noFullscreenActions") ? %orig(NO) : %orig; }
+- (BOOL)enabled { YTLFIRE("YTFullscreenActionsView", "enabled"); return ytlBool(@"noFullscreenActions") ? NO : YES; }
+- (void)setEnabled:(BOOL)arg1 { YTLFIRE("YTFullscreenActionsView", "setEnabled:"); ytlBool(@"noFullscreenActions") ? %orig(NO) : %orig; }
 %end
 
 // Dont Show Related Videos on Finish
 %hook YTFullscreenEngagementOverlayController
-- (void)setRelatedVideosVisible:(BOOL)arg1 { ytlBool(@"noRelatedVids") ? %orig(NO) : %orig; }
+- (void)setRelatedVideosVisible:(BOOL)arg1 { YTLFIRE("YTFullscreenEngagementOverlayController", "setRelatedVideosVisible:"); ytlBool(@"noRelatedVids") ? %orig(NO) : %orig; }
 %end
 
 // Hide Paid Promotion Cards
 %hook YTMainAppVideoPlayerOverlayViewController
 // (Removed dead setPaidContentWithPlayerData: -- that selector moved to the inline-muted overlay
 // class in 21.x; noPromotionCards is handled by the didInsertPlayerOverlay: identity check below.)
-- (void)playerOverlayProvider:(YTPlayerOverlayProvider *)provider didInsertPlayerOverlay:(YTPlayerOverlay *)overlay {
+- (void)playerOverlayProvider:(YTPlayerOverlayProvider *)provider didInsertPlayerOverlay:(YTPlayerOverlay *)overlay { YTLFIRE("YTMainAppVideoPlayerOverlayViewController", "playerOverlayProvider:didInsertPlayerOverlay:");
     YTLLogT(YTLCatPlayer, @"TRACE overlay.insert  %@", [overlay overlayIdentifier]);
     if ([[overlay overlayIdentifier] isEqualToString:@"player_overlay_paid_content"] && ytlBool(@"noPromotionCards")) return;
     %orig;
@@ -2869,46 +2869,46 @@ static void ytlLatchPanel(id panel) {
 %end
 
 %hook YTInlineMutedPlaybackPlayerOverlayViewController
-- (void)setPaidContentWithPlayerData:(id)data { if (!ytlBool(@"noPromotionCards")) %orig; }
+- (void)setPaidContentWithPlayerData:(id)data { YTLFIRE("YTInlineMutedPlaybackPlayerOverlayViewController", "setPaidContentWithPlayerData:"); if (!ytlBool(@"noPromotionCards")) %orig; }
 %end
 
 %hook YTInlinePlayerBarContainerView
-- (void)setPlayerBarAlpha:(CGFloat)alpha { ytlBool(@"persistentProgressBar") ? %orig(1.0) : %orig; }
+- (void)setPlayerBarAlpha:(CGFloat)alpha { YTLFIRE("YTInlinePlayerBarContainerView", "setPlayerBarAlpha:"); ytlBool(@"persistentProgressBar") ? %orig(1.0) : %orig; }
 %end
 
 // Remove Watermarks
 %hook YTAnnotationsViewController
-- (void)loadFeaturedChannelWatermark { if (!ytlBool(@"noWatermarks")) %orig; }
+- (void)loadFeaturedChannelWatermark { YTLFIRE("YTAnnotationsViewController", "loadFeaturedChannelWatermark"); if (!ytlBool(@"noWatermarks")) %orig; }
 %end
 
 %hook YTMainAppVideoPlayerOverlayView
-- (BOOL)isWatermarkEnabled { return ytlBool(@"noWatermarks") ? NO : %orig; }
+- (BOOL)isWatermarkEnabled { YTLFIRE("YTMainAppVideoPlayerOverlayView", "isWatermarkEnabled"); return ytlBool(@"noWatermarks") ? NO : %orig; }
 %end
 
 // Forcibly Enable Miniplayer
 // YT 21.x switched to a floating miniplayer (YTWatchMiniBarViewController -> ...FloatingMiniplayerViewController).
 %hook YTWatchFloatingMiniplayerViewController
-- (void)updateMiniBarPlayerStateFromRenderer { if (!ytlBool(@"miniplayer")) %orig; }
+- (void)updateMiniBarPlayerStateFromRenderer { YTLFIRE("YTWatchFloatingMiniplayerViewController", "updateMiniBarPlayerStateFromRenderer"); if (!ytlBool(@"miniplayer")) %orig; }
 %end
 
 // Portrait Fullscreen
 %hook YTWatchViewController
-- (unsigned long long)allowedFullScreenOrientations { return ytlBool(@"portraitFullscreen") ? UIInterfaceOrientationMaskAllButUpsideDown : %orig; }
+- (unsigned long long)allowedFullScreenOrientations { YTLFIRE("YTWatchViewController", "allowedFullScreenOrientations"); return ytlBool(@"portraitFullscreen") ? UIInterfaceOrientationMaskAllButUpsideDown : %orig; }
 %end
 
 // Disable Autoplay
 %hook YTPlaybackConfig
-- (void)setStartPlayback:(BOOL)arg1 { ytlBool(@"disableAutoplay") ? %orig(NO) : %orig; }
+- (void)setStartPlayback:(BOOL)arg1 { YTLFIRE("YTPlaybackConfig", "setStartPlayback:"); ytlBool(@"disableAutoplay") ? %orig(NO) : %orig; }
 %end
 
 // Skip Content Warning (https://github.com/qnblackcat/uYouPlus/blob/main/uYouPlus.xm#L452-L454)
 %hook YTPlayabilityResolutionUserActionUIControllerImpl
-- (void)showConfirmAlert { ytlBool(@"noContentWarning") ? [self confirmAlertDidPressConfirm] : %orig; }
+- (void)showConfirmAlert { YTLFIRE("YTPlayabilityResolutionUserActionUIControllerImpl", "showConfirmAlert"); ytlBool(@"noContentWarning") ? [self confirmAlertDidPressConfirm] : %orig; }
 %end
 
 // Classic Video Quality (https://github.com/PoomSmart/YTClassicVideoQuality)
 %hook YTVideoQualitySwitchControllerFactoryImpl
-- (id)videoQualitySwitchControllerWithParentResponder:(id)responder {
+- (id)videoQualitySwitchControllerWithParentResponder:(id)responder { YTLFIRE("YTVideoQualitySwitchControllerFactoryImpl", "videoQualitySwitchControllerWithParentResponder:");
     Class originalClass = %c(YTVideoQualitySwitchOriginalController);
     return ytlBool(@"classicQuality") && originalClass ? [[originalClass alloc] initWithParentResponder:responder] : %orig;
 }
@@ -2916,7 +2916,7 @@ static void ytlLatchPanel(id panel) {
 
 // Extra Speed Options
 %hook YTVarispeedSwitchControllerImpl
-- (void)setDelegate:(id)arg1 {
+- (void)setDelegate:(id)arg1 { YTLFIRE("YTVarispeedSwitchControllerImpl", "setDelegate:");
     NSMutableArray *optionsCopy = [ytlSafeValueForKey(self, @"_options", @"extraSpeedOptions", YTL_SITE) mutableCopy];
     NSArray *speedOptions = @[@"2.5", @"3", @"3.5", @"4", @"5"];
 
@@ -2955,25 +2955,25 @@ static void ytlLatchPanel(id panel) {
 // YT 21.x moved the player bar to YTModularPlayerBarController; instead of the old
 // didMoveToWindow-on-the-view trick, just force the setter off (more robust anyway).
 %hook YTModularPlayerBarController
-- (void)setEnableSnapToChapter:(BOOL)arg1 { %orig(ytlBool(@"dontSnapToChapter") ? NO : arg1); }
+- (void)setEnableSnapToChapter:(BOOL)arg1 { YTLFIRE("YTModularPlayerBarController", "setEnableSnapToChapter:"); %orig(ytlBool(@"dontSnapToChapter") ? NO : arg1); }
 %end
 
 // Red Progress Bar and Gray Buffer Progress
 %hook YTInlinePlayerBarContainerView
-- (id)quietProgressBarColor { return ytlBool(@"redProgressBar") ? [UIColor redColor] : %orig; }
+- (id)quietProgressBarColor { YTLFIRE("YTInlinePlayerBarContainerView", "quietProgressBarColor"); return ytlBool(@"redProgressBar") ? [UIColor redColor] : %orig; }
 %end
 
 // YT 21.x: buffer color moved to YTPlayerBarSegmentView. (Also always call %orig now --
 // the old hook skipped it entirely when redProgressBar was off, leaving the buffer uncolored.)
 %hook YTPlayerBarSegmentView
-- (void)setBufferedProgressBarColor:(id)arg1 { %orig(ytlBool(@"redProgressBar") ? [UIColor colorWithRed:0.65 green:0.65 blue:0.65 alpha:0.60] : arg1); }
+- (void)setBufferedProgressBarColor:(id)arg1 { YTLFIRE("YTPlayerBarSegmentView", "setBufferedProgressBarColor:"); %orig(ytlBool(@"redProgressBar") ? [UIColor colorWithRed:0.65 green:0.65 blue:0.65 alpha:0.60] : arg1); }
 %end
 
 // Disable Hints
 
 %hook YTUserDefaults
-- (BOOL)areHintsDisabled { return ytlBool(@"noHints") ? YES : NO; }
-- (void)setHintsDisabled:(BOOL)arg1 { ytlBool(@"noHints") ? %orig(YES) : %orig; }
+- (BOOL)areHintsDisabled { YTLFIRE("YTUserDefaults", "areHintsDisabled"); return ytlBool(@"noHints") ? YES : NO; }
+- (void)setHintsDisabled:(BOOL)arg1 { YTLFIRE("YTUserDefaults", "setHintsDisabled:"); ytlBool(@"noHints") ? %orig(YES) : %orig; }
 %end
 
 // ============================================================================
@@ -3040,7 +3040,7 @@ void autoSkipShorts(YTPlayerViewController *self, YTSingleVideoController *video
 // silently died -- gYTLPlayer never got set (breaking the queue's "is anything playing?" check)
 // and the per-video auto-* features below stopped running. This callback is the live replacement:
 // it fires when a new content video becomes active. Repeat calls for the same video are ignored.
-- (void)playbackController:(id)arg1 didActivateNewPlaybackWithContentVideo:(id)arg2 {
+- (void)playbackController:(id)arg1 didActivateNewPlaybackWithContentVideo:(id)arg2 { YTLFIRE("YTPlayerViewController", "playbackController:didActivateNewPlaybackWithContentVideo:");
     %orig;
 
     gYTLPlayer = self; // latch the live player so the queue knows a video is open
@@ -3064,7 +3064,7 @@ void autoSkipShorts(YTPlayerViewController *self, YTSingleVideoController *video
 // This is what makes the queue a QUEUE: the player tells us a video finished, and
 // if we've got something lined up, we play it. Note it fires no matter what the
 // autoplay toggle says -- a queue you built by hand should drain even with autoplay off.
-- (void)playbackControllerDidFinishPlayback:(id)arg1 {
+- (void)playbackControllerDidFinishPlayback:(id)arg1 { YTLFIRE("YTPlayerViewController", "playbackControllerDidFinishPlayback:");
     %orig;
     YTLLogD(YTLCatQueue, @"finish: engaged=%d count=%lu", gYTLQueueEngaged, (unsigned long)[YTLQueueManager shared].count);
     // Only advance while the session is engaged with the queue (see gYTLQueueEngaged) -- so
@@ -3199,7 +3199,7 @@ void autoSkipShorts(YTPlayerViewController *self, YTSingleVideoController *video
 
 // (Removed the dead singleVideo:currentVideoTimeDidChange: twin -- 21.x renamed the observer to
 // potentiallyMutatedSingleVideo:...; the live hook below already drives end-time + auto-skip.)
-- (void)potentiallyMutatedSingleVideo:(YTSingleVideoController *)video currentVideoTimeDidChange:(YTSingleVideoTime *)time {
+- (void)potentiallyMutatedSingleVideo:(YTSingleVideoController *)video currentVideoTimeDidChange:(YTSingleVideoTime *)time { YTLFIRE("YTPlayerViewController", "potentiallyMutatedSingleVideo:currentVideoTimeDidChange:");
     %orig;
 
     addEndTime(self, video, time);
@@ -3209,7 +3209,7 @@ void autoSkipShorts(YTPlayerViewController *self, YTSingleVideoController *video
 
 %hook YTInlinePlayerBarContainerView
 %property (nonatomic, strong) NSString *endTimeString;
-- (void)setPeekableViewVisible:(BOOL)visible {
+- (void)setPeekableViewVisible:(BOOL)visible { YTLFIRE("YTInlinePlayerBarContainerView", "setPeekableViewVisible:");
     %orig;
 
     if (!ytlBool(@"videoEndTime")) return;
@@ -3223,18 +3223,18 @@ void autoSkipShorts(YTPlayerViewController *self, YTSingleVideoController *video
 
 // Exit Fullscreen on Finish
 %hook YTWatchFlowController
-- (BOOL)shouldExitFullScreenOnFinish { return ytlBool(@"exitFullscreen") ? YES : NO; }
+- (BOOL)shouldExitFullScreenOnFinish { YTLFIRE("YTWatchFlowController", "shouldExitFullScreenOnFinish"); return ytlBool(@"exitFullscreen") ? YES : NO; }
 %end
 
 %hook YTMainAppVideoPlayerOverlayViewController
 // Disable Double Tap To Seek
-- (BOOL)allowDoubleTapToSeekGestureRecognizer { return ytlBool(@"noDoubleTapToSeek") ? NO : %orig; }
+- (BOOL)allowDoubleTapToSeekGestureRecognizer { YTLFIRE("YTMainAppVideoPlayerOverlayViewController", "allowDoubleTapToSeekGestureRecognizer"); return ytlBool(@"noDoubleTapToSeek") ? NO : %orig; }
 
 // Disable Two Finger Double Tap
-- (BOOL)allowTwoFingerDoubleTapGestureRecognizer { return ytlBool(@"noTwoFingerSnapToChapter") ? NO : %orig; }
+- (BOOL)allowTwoFingerDoubleTapGestureRecognizer { YTLFIRE("YTMainAppVideoPlayerOverlayViewController", "allowTwoFingerDoubleTapGestureRecognizer"); return ytlBool(@"noTwoFingerSnapToChapter") ? NO : %orig; }
 
 // Copy Timestamped Link by Pressing On Pause
-- (void)didPressPause:(id)arg1 {
+- (void)didPressPause:(id)arg1 { YTLFIRE("YTMainAppVideoPlayerOverlayViewController", "didPressPause:");
     %orig;
 
     if (ytlBool(@"copyWithTimestamp")) {
@@ -3254,7 +3254,7 @@ void autoSkipShorts(YTPlayerViewController *self, YTSingleVideoController *video
 
 // Fit 'Play All' Buttons Text For Localizations
 %hook YTQTMButton
-- (UILabel *)titleLabel {
+- (UILabel *)titleLabel { YTLFIRE("YTQTMButton", "titleLabel");
     UILabel *label = %orig;
 
     if ([self.accessibilityIdentifier isEqualToString:@"id.playlist.playall.button"]) {
@@ -3275,7 +3275,7 @@ void autoSkipShorts(YTPlayerViewController *self, YTSingleVideoController *video
 // Keep this body in sync with the one above. (21.25/21.31 = YTReelPlayerButton,
 // 21.36+ = YTReelPlayerPivotButton.)
 %hook YTReelPlayerPivotButton
-- (UILabel *)titleLabel {
+- (UILabel *)titleLabel { YTLFIRE("YTReelPlayerPivotButton", "titleLabel");
     UILabel *label = %orig;
     label.adjustsFontSizeToFitWidth = YES;
 
@@ -3285,7 +3285,7 @@ void autoSkipShorts(YTPlayerViewController *self, YTSingleVideoController *video
 
 // Fix Playlist Mini-bar Height For Small Screens
 %hook YTPlaylistMiniBarView
-- (void)setFrame:(CGRect)frame {
+- (void)setFrame:(CGRect)frame { YTLFIRE("YTPlaylistMiniBarView", "setFrame:");
     if (frame.size.height < 54.0) frame.size.height = 54.0;
     %orig(frame);
 }
@@ -3482,7 +3482,7 @@ static BOOL ytlSuppressNativeQueueRow(id renderer) {
 // Remove "Play next in queue" from the menu @PoomSmart (https://github.com/qnblackcat/uYouPlus/issues/1138#issuecomment-1606415080)
 // YT 21.x renamed YTMenuItemVisibilityHandler -> ...HandlerImpl (same method).
 %hook YTMenuItemVisibilityHandlerImpl
-- (BOOL)shouldShowServiceItemRenderer:(YTIMenuConditionalServiceItemRenderer *)renderer {
+- (BOOL)shouldShowServiceItemRenderer:(YTIMenuConditionalServiceItemRenderer *)renderer { YTLFIRE("YTMenuItemVisibilityHandlerImpl", "shouldShowServiceItemRenderer:");
     YTLLogT(YTLCatMenu, @"menu-item: service    icon=%d text=%@ cls=%@",
            ytlMenuIconType(renderer), ytlMenuItemText(renderer), [renderer class]);
     BOOL show;
@@ -3497,7 +3497,7 @@ static BOOL ytlSuppressNativeQueueRow(id renderer) {
 // Hooked for the trace as much as the removal: we do not yet know which of the two visibility
 // callbacks "Add to queue" arrives on, and an unlogged callback is how a dead hook ships.
 // Selector confirmed on YTMenuItemVisibilityHandlerImpl in the 21.36.6 class-dump.
-- (BOOL)shouldShowNavigationItemRenderer:(id)renderer {
+- (BOOL)shouldShowNavigationItemRenderer:(id)renderer { YTLFIRE("YTMenuItemVisibilityHandlerImpl", "shouldShowNavigationItemRenderer:");
     YTLLogT(YTLCatMenu, @"menu-item: navigation icon=%d text=%@ cls=%@",
            ytlMenuIconType(renderer), ytlMenuItemText(renderer), [renderer class]);
     BOOL show = ytlSuppressNativeQueueRow(renderer) ? NO : %orig;
@@ -3508,7 +3508,7 @@ static BOOL ytlSuppressNativeQueueRow(id renderer) {
 
 // Remove Download button from the menu
 %hook YTDefaultSheetController
-- (void)addAction:(YTActionSheetAction *)action {
+- (void)addAction:(YTActionSheetAction *)action { YTLFIRE("YTDefaultSheetController", "addAction:");
     NSString *identifier = ytlSafeValueForKey(action, @"_accessibilityIdentifier", @"menuRemoval", YTL_SITE);
 
     NSDictionary *actionsToRemove = @{
@@ -3564,7 +3564,7 @@ static BOOL findCell(ASNodeController *nodeController, NSArray <NSString *> *ide
 }
 
 %hook ASCollectionView
-- (CGSize)sizeForElement:(ASCollectionElement *)element {
+- (CGSize)sizeForElement:(ASCollectionElement *)element { YTLFIRE("ASCollectionView", "sizeForElement:");
     if ([self.accessibilityIdentifier isEqualToString:@"id.video.scrollable_action_bar"]) {
         ASCellNode *node = [element node];
         ASNodeController *nodeController = [node controller];
@@ -3596,8 +3596,8 @@ static BOOL findCell(ASNodeController *nodeController, NSArray <NSString *> *ide
 // Shorts Progress Bar (https://github.com/PoomSmart/YTShortsProgress)
 %hook YTReelPlayerViewController
 // (Removed dead shouldEnablePlayerBar -- absent on 21.x; shouldAlwaysEnablePlayerBar covers it.)
-- (BOOL)shouldAlwaysEnablePlayerBar { return ytlBool(@"shortsProgress") ? YES : NO; }
-- (BOOL)shouldEnablePlayerBarOnlyOnPause { return ytlBool(@"shortsProgress") ? NO : YES; }
+- (BOOL)shouldAlwaysEnablePlayerBar { YTLFIRE("YTReelPlayerViewController", "shouldAlwaysEnablePlayerBar"); return ytlBool(@"shortsProgress") ? YES : NO; }
+- (BOOL)shouldEnablePlayerBarOnlyOnPause { YTLFIRE("YTReelPlayerViewController", "shouldEnablePlayerBarOnlyOnPause"); return ytlBool(@"shortsProgress") ? NO : YES; }
 %end
 
 // (Removed the dead YTReelPlayerViewControllerSub hook — class + shouldEnablePlayerBar are gone
@@ -3605,12 +3605,12 @@ static BOOL findCell(ASNodeController *nodeController, NSArray <NSString *> *ide
 // the YTColdConfig/YTHotConfig scrubber flags.)
 
 %hook YTShortsPlayerViewController
-- (BOOL)shouldAlwaysEnablePlayerBar { return ytlBool(@"shortsProgress") ? YES : NO; }
-- (BOOL)shouldEnablePlayerBarOnlyOnPause { return ytlBool(@"shortsProgress") ? NO : YES; }
+- (BOOL)shouldAlwaysEnablePlayerBar { YTLFIRE("YTShortsPlayerViewController", "shouldAlwaysEnablePlayerBar"); return ytlBool(@"shortsProgress") ? YES : NO; }
+- (BOOL)shouldEnablePlayerBarOnlyOnPause { YTLFIRE("YTShortsPlayerViewController", "shouldEnablePlayerBarOnlyOnPause"); return ytlBool(@"shortsProgress") ? NO : YES; }
 %end
 
 %hook YTColdConfig
-- (BOOL)iosEnableVideoPlayerScrubber { return ytlBool(@"shortsProgress") ? YES : NO; }
+- (BOOL)iosEnableVideoPlayerScrubber { YTLFIRE("YTColdConfig", "iosEnableVideoPlayerScrubber"); return ytlBool(@"shortsProgress") ? YES : NO; }
 // REMOVED (21.36.6): iosUseSystemVolumeControlInFullscreen is gone from YTColdConfig, so the
 // stockVolumeHUD toggle never did anything. Verified by class-dump, not by strings.
 %end
@@ -3619,12 +3619,12 @@ static BOOL findCell(ASNodeController *nodeController, NSArray <NSString *> *ide
 
 // Dont Startup Shorts
 %hook YTShortsStartupCoordinatorImpl
-- (id)evaluateResumeToShorts { return ytlBool(@"resumeShorts") ? nil : %orig; }
+- (id)evaluateResumeToShorts { YTLFIRE("YTShortsStartupCoordinatorImpl", "evaluateResumeToShorts"); return ytlBool(@"resumeShorts") ? nil : %orig; }
 %end
 
 // Hide Shorts Elements
 %hook YTReelPausedStateCarouselView
-- (void)setPausedStateCarouselVisible:(BOOL)arg1 animated:(BOOL)arg2 { ytlBool(@"hideShortsSubscriptions") ? %orig(arg1 = NO, arg2) : %orig; }
+- (void)setPausedStateCarouselVisible:(BOOL)arg1 animated:(BOOL)arg2 { YTLFIRE("YTReelPausedStateCarouselView", "setPausedStateCarouselVisible:animated:"); ytlBool(@"hideShortsSubscriptions") ? %orig(arg1 = NO, arg2) : %orig; }
 %end
 
 // DEAD (21.x): YTReelWatchPlaybackOverlayView no longer exposes per-button setters -- the Shorts
@@ -3646,15 +3646,15 @@ static BOOL findCell(ASNodeController *nodeController, NSArray <NSString *> *ide
 // walking ELM nodes -- but we CAN drop the whole column. Present on 21.25.5/21.31.3/21.36.6, so
 // this works across the whole support window (unlike the per-button setters, which never fired).
 %hook YTReelWatchPlaybackOverlayView
-- (void)setActionBarElementRenderer:(id)renderer { if (!ytlBool(@"hideShortsActionBar")) %orig; }
+- (void)setActionBarElementRenderer:(id)renderer { YTLFIRE("YTReelWatchPlaybackOverlayView", "setActionBarElementRenderer:"); if (!ytlBool(@"hideShortsActionBar")) %orig; }
 %end
 
 %hook YTReelHeaderView
-- (void)setTitleLabelVisible:(BOOL)arg1 animated:(BOOL)arg2 { ytlBool(@"hideShortsLogo") ? %orig(arg1 = NO, arg2) : %orig; }
+- (void)setTitleLabelVisible:(BOOL)arg1 animated:(BOOL)arg2 { YTLFIRE("YTReelHeaderView", "setTitleLabelVisible:animated:"); ytlBool(@"hideShortsLogo") ? %orig(arg1 = NO, arg2) : %orig; }
 %end
 
 %hook YTReelTransparentStackView
-- (void)layoutSubviews {
+- (void)layoutSubviews { YTLFIRE("YTReelTransparentStackView", "layoutSubviews");
     %orig;
 
     for (YTQTMButton *button in self.subviews) {
@@ -3677,7 +3677,7 @@ static BOOL findCell(ASNodeController *nodeController, NSArray <NSString *> *ide
 static BOOL isOverlayShown = YES;
 
 %hook YTPlayerView
-- (void)didPinch:(UIPinchGestureRecognizer *)gesture {
+- (void)didPinch:(UIPinchGestureRecognizer *)gesture { YTLFIRE("YTPlayerView", "didPinch:");
     %orig;
 
     if (ytlBool(@"pinchToFullscreenShorts") && [self.playerViewDelegate.parentViewController isKindOfClass:NSClassFromString(@"YTShortsPlayerViewController")]) {
@@ -3706,7 +3706,7 @@ static BOOL isOverlayShown = YES;
 %end
 
 %hook YTReelContentView
-- (void)setPlaybackView:(id)arg1 {
+- (void)setPlaybackView:(id)arg1 { YTLFIRE("YTReelContentView", "setPlaybackView:");
     %orig;
 
     self.playbackOverlay.alpha = isOverlayShown;
@@ -4065,7 +4065,7 @@ static id ytlInjectPostActions(id actions, UIView *fromView, id entry);
 // Only the shouldLogItems: variant — it is the one that fired on every traced surface (home ⋯,
 // home long-press, channel-Videos ⋯ + long-press). Hooking the sibling too would double-append
 // if one calls the other.
-- (id)actionsForRenderers:(id)renderers fromView:(UIView *)view entry:(id)entry shouldLogItems:(BOOL)items firstResponder:(id)responder {
+- (id)actionsForRenderers:(id)renderers fromView:(UIView *)view entry:(id)entry shouldLogItems:(BOOL)items firstResponder:(id)responder { YTLFIRE("YTMenuController", "actionsForRenderers:fromView:entry:shouldLogItems:firstResponder:");
     // Chain both injectors on the one menu choke point. A given menu is either a video's or a
     // post's, so exactly one injects; the other no-ops (queue finds no video ID / post finds no
     // backstage container).
@@ -4167,7 +4167,7 @@ static void genImageFromLayer(CALayer *layer, UIColor *backgroundColor, void (^c
 %end
 
 %hook ASDisplayNode
-- (void)setFrame:(CGRect)frame {
+- (void)setFrame:(CGRect)frame { YTLFIRE("ASDisplayNode", "setFrame:");
     %orig;
 
     if (ytlBool(@"commentManager") && [ytlSafeValueForKey(self, @"_accessibilityIdentifier", @"commentManager", YTL_SITE) isEqualToString:@"id.comment.content.label"]) {
@@ -4213,7 +4213,7 @@ static void genImageFromLayer(CALayer *layer, UIColor *backgroundColor, void (^c
 %end
 
 %hook YTImageZoomNode
-- (BOOL)gestureRecognizer:(id)arg1 shouldRecognizeSimultaneouslyWithGestureRecognizer:(id)arg2 {
+- (BOOL)gestureRecognizer:(id)arg1 shouldRecognizeSimultaneouslyWithGestureRecognizer:(id)arg2 { YTLFIRE("YTImageZoomNode", "gestureRecognizer:shouldRecognizeSimultaneouslyWithGestureRecognizer:");
     BOOL isImageLoaded = [ytlSafeValueForKey(self, @"_didLoadImage", @"postManager", YTL_SITE) boolValue];
     if (ytlBool(@"postManager") && isImageLoaded) {
         ASDisplayNode *displayNode = (ASDisplayNode *)self;
@@ -5076,7 +5076,7 @@ static id ytlInjectPostActions(id actions, UIView *fromView, id entry) {
 }
 
 %hook _ASDisplayView
-- (void)setKeepalive_node:(id)arg1 {
+- (void)setKeepalive_node:(id)arg1 { YTLFIRE("_ASDisplayView", "setKeepalive_node:");
     %orig;
 
     NSString *desc = [self description];
@@ -5265,7 +5265,7 @@ static id ytlInjectPostActions(id actions, UIView *fromView, id entry) {
 
 // Remove Tabs
 %hook YTPivotBarView
-- (void)setRenderer:(YTIPivotBarRenderer *)renderer {
+- (void)setRenderer:(YTIPivotBarRenderer *)renderer { YTLFIRE("YTPivotBarView", "setRenderer:");
     NSMutableArray <YTIPivotBarSupportedRenderers *> *items = [renderer itemsArray];
 
     NSDictionary *identifiersToRemove = @{
@@ -5307,13 +5307,13 @@ static id ytlInjectPostActions(id actions, UIView *fromView, id entry) {
 
 // Hide Tab Bar Indicators
 %hook YTPivotBarIndicatorView
-- (void)setFillColor:(id)arg1 { %orig(ytlBool(@"removeIndicators") ? [UIColor clearColor] : arg1); }
-- (void)setBorderColor:(id)arg1 { %orig(ytlBool(@"removeIndicators") ? [UIColor clearColor] : arg1); }
+- (void)setFillColor:(id)arg1 { YTLFIRE("YTPivotBarIndicatorView", "setFillColor:"); %orig(ytlBool(@"removeIndicators") ? [UIColor clearColor] : arg1); }
+- (void)setBorderColor:(id)arg1 { YTLFIRE("YTPivotBarIndicatorView", "setBorderColor:"); %orig(ytlBool(@"removeIndicators") ? [UIColor clearColor] : arg1); }
 %end
 
 // Hide Tab Labels
 %hook YTPivotBarItemView
-- (void)setRenderer:(YTIPivotBarRenderer *)renderer {
+- (void)setRenderer:(YTIPivotBarRenderer *)renderer { YTLFIRE("YTPivotBarItemView", "setRenderer:");
     %orig;
 
     if (ytlBool(@"removeLabels")) {
@@ -5339,7 +5339,7 @@ static id ytlInjectPostActions(id actions, UIView *fromView, id entry) {
 // Startup Tab
 BOOL isTabSelected = NO;
 %hook YTPivotBarViewController
-- (void)viewDidAppear:(BOOL)animated {
+- (void)viewDidAppear:(BOOL)animated { YTLFIRE("YTPivotBarViewController", "viewDidAppear:");
     %orig;
 
     if (!isTabSelected && !ytlBool(@"shortsOnlyMode")) {
@@ -5356,7 +5356,7 @@ BOOL isTabSelected = NO;
 %end
 
 %hook YTAppViewControllerImpl
-- (void)showPivotBar {
+- (void)showPivotBar { YTLFIRE("YTAppViewControllerImpl", "showPivotBar");
     if (!ytlBool(@"shortsOnlyMode")) {
         %orig;
 
@@ -5366,7 +5366,7 @@ BOOL isTabSelected = NO;
 %end
 
 %hook YTReelWatchRootViewController
-- (void)viewDidAppear:(BOOL)animated {
+- (void)viewDidAppear:(BOOL)animated { YTLFIRE("YTReelWatchRootViewController", "viewDidAppear:");
     %orig;
 
     if (ytlBool(@"shortsOnlyMode")) {
@@ -5380,7 +5380,7 @@ BOOL isTabSelected = NO;
 // ============================================================================
 
 %hook YTEngagementPanelView
-- (void)layoutSubviews {
+- (void)layoutSubviews { YTLFIRE("YTEngagementPanelView", "layoutSubviews");
     %orig;
 
     if (ytlBool(@"copyVideoInfo") && [self.panelIdentifier.identifierString isEqualToString:@"video-description-ep-identifier"]) {
@@ -5478,7 +5478,7 @@ static void manageSpeedmasterYTLite(UILongPressGestureRecognizer *gesture, YTMai
 }
 
 %hook YTMainAppVideoPlayerOverlayView
-- (void)setSeekAnywherePanGestureRecognizer:(id)arg1 {
+- (void)setSeekAnywherePanGestureRecognizer:(id)arg1 { YTLFIRE("YTMainAppVideoPlayerOverlayView", "setSeekAnywherePanGestureRecognizer:");
     if (ytlInt(@"speedIndex") == 0) return %orig;
 
     UILongPressGestureRecognizer *longPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(speedmasterYtLite:)];
@@ -5496,7 +5496,7 @@ static void manageSpeedmasterYTLite(UILongPressGestureRecognizer *gesture, YTMai
 %end
 
 %hook YTSpeedmasterController
-- (void)speedmasterDidLongPressWithRecognizer:(UILongPressGestureRecognizer *)gesture {
+- (void)speedmasterDidLongPressWithRecognizer:(UILongPressGestureRecognizer *)gesture { YTLFIRE("YTSpeedmasterController", "speedmasterDidLongPressWithRecognizer:");
     if (ytlInt(@"speedIndex") == 0) return;
     if (ytlInt(@"speedIndex") == 1) return %orig;
 
@@ -5630,50 +5630,50 @@ static NSArray *ytlCleanPasteboardItems(NSArray<NSDictionary<NSString *, id> *> 
 @interface _UIConcretePasteboard : UIPasteboard @end
 
 %hook _UIConcretePasteboard
-- (void)setString:(NSString *)string {
+- (void)setString:(NSString *)string { YTLFIRE("_UIConcretePasteboard", "setString:");
     YTLLogT(YTLCatShare, @"PB setString: %lu chars", (unsigned long)string.length);
     %orig(ytlStringStripSi(string));
 }
-- (void)setObjects:(NSArray *)objects {
+- (void)setObjects:(NSArray *)objects { YTLFIRE("_UIConcretePasteboard", "setObjects:");
     YTLLogT(YTLCatShare, @"PB setObjects: %lu item(s)", (unsigned long)objects.count);
     if (!ytlBool(@"noShareChunk") || objects.count == 0) return %orig;
     NSMutableArray *out = [NSMutableArray arrayWithCapacity:objects.count];
     for (id o in objects) [out addObject:ytlCleanPasteboardValue(o)];
     %orig(out);
 }
-- (void)setStrings:(NSArray<NSString *> *)strings {
+- (void)setStrings:(NSArray<NSString *> *)strings { YTLFIRE("_UIConcretePasteboard", "setStrings:");
     YTLLogT(YTLCatShare, @"PB setStrings: %lu item(s)", (unsigned long)strings.count);
     if (!ytlBool(@"noShareChunk") || strings.count == 0) return %orig;
     NSMutableArray *out = [NSMutableArray arrayWithCapacity:strings.count];
     for (NSString *s in strings) [out addObject:ytlStringStripSi(s)];
     %orig(out);
 }
-- (void)setURL:(NSURL *)url {
+- (void)setURL:(NSURL *)url { YTLFIRE("_UIConcretePasteboard", "setURL:");
     YTLLogT(YTLCatShare, @"PB setURL: %@", url.host);          // host only -- the path can carry anything
     %orig((NSURL *)ytlCleanPasteboardValue(url));
 }
-- (void)setURLs:(NSArray<NSURL *> *)urls {
+- (void)setURLs:(NSArray<NSURL *> *)urls { YTLFIRE("_UIConcretePasteboard", "setURLs:");
     YTLLogT(YTLCatShare, @"PB setURLs: %lu item(s)", (unsigned long)urls.count);
     if (!ytlBool(@"noShareChunk") || urls.count == 0) return %orig;
     NSMutableArray *out = [NSMutableArray arrayWithCapacity:urls.count];
     for (NSURL *u in urls) [out addObject:ytlCleanPasteboardValue(u)];
     %orig(out);
 }
-- (void)setValue:(id)value forPasteboardType:(NSString *)pasteboardType {
+- (void)setValue:(id)value forPasteboardType:(NSString *)pasteboardType { YTLFIRE("_UIConcretePasteboard", "setValue:forPasteboardType:");
     // Type only, never the value: this is whatever the user copied. The audit that fixed the
     // other setters missed these three; same rule applies.
     YTLLogT(YTLCatShare, @"PB setValue: forType:%@", pasteboardType);
     %orig(ytlCleanPasteboardValue(value), pasteboardType);
 }
-- (void)setData:(NSData *)data forPasteboardType:(NSString *)pasteboardType {
+- (void)setData:(NSData *)data forPasteboardType:(NSString *)pasteboardType { YTLFIRE("_UIConcretePasteboard", "setData:forPasteboardType:");
     YTLLogT(YTLCatShare, @"PB setData(len=%lu) forType:%@", (unsigned long)data.length, pasteboardType);
     %orig((NSData *)ytlCleanPasteboardValue(data), pasteboardType);
 }
-- (void)setItems:(NSArray<NSDictionary<NSString *, id> *> *)items {
+- (void)setItems:(NSArray<NSDictionary<NSString *, id> *> *)items { YTLFIRE("_UIConcretePasteboard", "setItems:");
     YTLLogT(YTLCatShare, @"PB setItems: %lu item(s)", (unsigned long)items.count);
     %orig(ytlCleanPasteboardItems(items));
 }
-- (void)setItems:(NSArray<NSDictionary<NSString *, id> *> *)items options:(NSDictionary *)options {
+- (void)setItems:(NSArray<NSDictionary<NSString *, id> *> *)items options:(NSDictionary *)options { YTLFIRE("_UIConcretePasteboard", "setItems:options:");
     YTLLogT(YTLCatShare, @"PB setItems:options: %lu item(s)", (unsigned long)items.count);
     %orig(ytlCleanPasteboardItems(items), options);
 }
@@ -5683,31 +5683,31 @@ static NSArray *ytlCleanPasteboardItems(NSArray<NSDictionary<NSString *, id> *> 
 // These concrete sharers each carry their own IMP of shareObjectWithID:...:URL:...
 // and may not call super, so we clean the URL arg on the base AND every subclass.
 %hook YTBaseSharer
-- (void)shareObjectWithID:(id)objectID shareType:(NSInteger)shareType URL:(NSURL *)url title:(NSString *)title successBlock:(id)successBlock errorBlock:(id)errorBlock {
+- (void)shareObjectWithID:(id)objectID shareType:(NSInteger)shareType URL:(NSURL *)url title:(NSString *)title successBlock:(id)successBlock errorBlock:(id)errorBlock { YTLFIRE("YTBaseSharer", "shareObjectWithID:shareType:URL:title:successBlock:errorBlock:");
     %orig(objectID, shareType, ytlStrippedShareURL(url), title, successBlock, errorBlock);
 }
 %end
 
 %hook YTCopyLinkSharer
-- (void)shareObjectWithID:(id)objectID shareType:(NSInteger)shareType URL:(NSURL *)url title:(NSString *)title successBlock:(id)successBlock errorBlock:(id)errorBlock {
+- (void)shareObjectWithID:(id)objectID shareType:(NSInteger)shareType URL:(NSURL *)url title:(NSString *)title successBlock:(id)successBlock errorBlock:(id)errorBlock { YTLFIRE("YTCopyLinkSharer", "shareObjectWithID:shareType:URL:title:successBlock:errorBlock:");
     %orig(objectID, shareType, ytlStrippedShareURL(url), title, successBlock, errorBlock);
 }
 %end
 
 %hook YTEmailSharer
-- (void)shareObjectWithID:(id)objectID shareType:(NSInteger)shareType URL:(NSURL *)url title:(NSString *)title successBlock:(id)successBlock errorBlock:(id)errorBlock {
+- (void)shareObjectWithID:(id)objectID shareType:(NSInteger)shareType URL:(NSURL *)url title:(NSString *)title successBlock:(id)successBlock errorBlock:(id)errorBlock { YTLFIRE("YTEmailSharer", "shareObjectWithID:shareType:URL:title:successBlock:errorBlock:");
     %orig(objectID, shareType, ytlStrippedShareURL(url), title, successBlock, errorBlock);
 }
 %end
 
 %hook YTSystemActivityDialogSharer
-- (void)shareObjectWithID:(id)objectID shareType:(NSInteger)shareType URL:(NSURL *)url title:(NSString *)title successBlock:(id)successBlock errorBlock:(id)errorBlock {
+- (void)shareObjectWithID:(id)objectID shareType:(NSInteger)shareType URL:(NSURL *)url title:(NSString *)title successBlock:(id)successBlock errorBlock:(id)errorBlock { YTLFIRE("YTSystemActivityDialogSharer", "shareObjectWithID:shareType:URL:title:successBlock:errorBlock:");
     %orig(objectID, shareType, ytlStrippedShareURL(url), title, successBlock, errorBlock);
 }
 %end
 
 %hook YTTextMessageSharer
-- (void)shareObjectWithID:(id)objectID shareType:(NSInteger)shareType URL:(NSURL *)url title:(NSString *)title successBlock:(id)successBlock errorBlock:(id)errorBlock {
+- (void)shareObjectWithID:(id)objectID shareType:(NSInteger)shareType URL:(NSURL *)url title:(NSString *)title successBlock:(id)successBlock errorBlock:(id)errorBlock { YTLFIRE("YTTextMessageSharer", "shareObjectWithID:shareType:URL:title:successBlock:errorBlock:");
     %orig(objectID, shareType, ytlStrippedShareURL(url), title, successBlock, errorBlock);
 }
 %end
@@ -5718,8 +5718,8 @@ static NSArray *ytlCleanPasteboardItems(NSArray<NSDictionary<NSString *, id> *> 
 
 // Disable Right-To-Left Formatting
 %hook NSParagraphStyle
-+ (NSWritingDirection)defaultWritingDirectionForLanguage:(id)lang { return ytlBool(@"disableRTL") ? NSWritingDirectionLeftToRight : %orig; }
-+ (NSWritingDirection)_defaultWritingDirection { return ytlBool(@"disableRTL") ? NSWritingDirectionLeftToRight : %orig; }
++ (NSWritingDirection)defaultWritingDirectionForLanguage:(id)lang { YTLFIRE("NSParagraphStyle", "defaultWritingDirectionForLanguage:"); return ytlBool(@"disableRTL") ? NSWritingDirectionLeftToRight : %orig; }
++ (NSWritingDirection)_defaultWritingDirection { YTLFIRE("NSParagraphStyle", "_defaultWritingDirection"); return ytlBool(@"disableRTL") ? NSWritingDirectionLeftToRight : %orig; }
 %end
 
 // Fix Albums For Russian Users
@@ -5739,7 +5739,7 @@ static NSURL *newCoverURL(NSURL *originalURL) {
 }
 
 %hook YTImageSelectionStrategyImageURLs
-- (id)initWithSelectedImageURL:(NSURL *)selectedImageURL updatedImageURL:(NSURL *)updatedImageURL {
+- (id)initWithSelectedImageURL:(NSURL *)selectedImageURL updatedImageURL:(NSURL *)updatedImageURL { YTLFIRE("YTImageSelectionStrategyImageURLs", "initWithSelectedImageURL:updatedImageURL:");
     return %orig(newCoverURL(selectedImageURL), newCoverURL(updatedImageURL));
 }
 %end
@@ -5780,31 +5780,31 @@ static NSURL *newCoverURL(NSURL *originalURL) {
 // The command crosses the C++/ObjC boundary as a const void *: declaring it (id) and messaging
 // it crashes. Do not "fix" the type.
 %hook ELMComponent
-- (void)handleCommand:(const void *)command { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand ELMComponent"); %orig; }
-- (void)handleCommand:(const void *)command additionalSenderState:(void *)state { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand+state ELMComponent"); %orig; }
+- (void)handleCommand:(const void *)command { YTLFIRE("ELMComponent", "handleCommand:"); YTLLogT(YTLCatCore, @"TRACE elm.handleCommand ELMComponent"); %orig; }
+- (void)handleCommand:(const void *)command additionalSenderState:(void *)state { YTLFIRE("ELMComponent", "handleCommand:additionalSenderState:"); YTLLogT(YTLCatCore, @"TRACE elm.handleCommand+state ELMComponent"); %orig; }
 %end
 
 %hook ELMNodeController
-- (void)handleCommand:(const void *)command { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand ELMNodeController"); %orig; }
-- (void)handleCommand:(const void *)command additionalSenderState:(void *)state { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand+state ELMNodeController"); %orig; }
+- (void)handleCommand:(const void *)command { YTLFIRE("ELMNodeController", "handleCommand:"); YTLLogT(YTLCatCore, @"TRACE elm.handleCommand ELMNodeController"); %orig; }
+- (void)handleCommand:(const void *)command additionalSenderState:(void *)state { YTLFIRE("ELMNodeController", "handleCommand:additionalSenderState:"); YTLLogT(YTLCatCore, @"TRACE elm.handleCommand+state ELMNodeController"); %orig; }
 %end
 
 %hook ELMReference
-- (void)handleCommand:(const void *)command { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand ELMReference"); %orig; }
-- (void)handleCommand:(const void *)command additionalSenderState:(void *)state { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand+state ELMReference"); %orig; }
+- (void)handleCommand:(const void *)command { YTLFIRE("ELMReference", "handleCommand:"); YTLLogT(YTLCatCore, @"TRACE elm.handleCommand ELMReference"); %orig; }
+- (void)handleCommand:(const void *)command additionalSenderState:(void *)state { YTLFIRE("ELMReference", "handleCommand:additionalSenderState:"); YTLLogT(YTLCatCore, @"TRACE elm.handleCommand+state ELMReference"); %orig; }
 %end
 
 %hook ELMViewHostController
-- (void)handleCommand:(const void *)command { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand ELMViewHostController"); %orig; }
-- (void)handleCommand:(const void *)command additionalSenderState:(void *)state { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand+state ELMViewHostController"); %orig; }
+- (void)handleCommand:(const void *)command { YTLFIRE("ELMViewHostController", "handleCommand:"); YTLLogT(YTLCatCore, @"TRACE elm.handleCommand ELMViewHostController"); %orig; }
+- (void)handleCommand:(const void *)command additionalSenderState:(void *)state { YTLFIRE("ELMViewHostController", "handleCommand:additionalSenderState:"); YTLLogT(YTLCatCore, @"TRACE elm.handleCommand+state ELMViewHostController"); %orig; }
 %end
 
 %hook YTCommandResponderEvent
-- (void)send { YTLLogT(YTLCatCore, @"TRACE responder.send  %@", [self class]); %orig; }
+- (void)send { YTLFIRE("YTCommandResponderEvent", "send"); YTLLogT(YTLCatCore, @"TRACE responder.send  %@", [self class]); %orig; }
 %end
 
 %hook YTAccountScopedCommandResponderEvent
-- (void)send { YTLLogT(YTLCatCore, @"TRACE responder.send(acct)  %@", [self class]); %orig; }
+- (void)send { YTLFIRE("YTAccountScopedCommandResponderEvent", "send"); YTLLogT(YTLCatCore, @"TRACE responder.send(acct)  %@", [self class]); %orig; }
 %end
 
 %ctor {

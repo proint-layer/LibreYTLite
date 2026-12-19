@@ -70,6 +70,7 @@ typedef NS_ENUM(uint8_t, YTLLogCat) {
     YTLCatPlayer,
     YTLCatSettings,
     YTLCatSideload,
+    YTLCatHooks,
     YTLCatCount
 };
 
@@ -182,3 +183,24 @@ YTLLogLevel ytlLogCompiledCeiling(void);
 #endif
 
 NS_ASSUME_NONNULL_END
+
+// Hook-fire census. One line the FIRST time a hook body runs, then never again -- so a sweep
+// answers "which of our hooks actually ran" as a readable set instead of a Trace firehose.
+//
+// This exists because static checking has a blind spot that cost us: %hook ELMController passed
+// every check a person would think to run and could never bind, because ELMController is a
+// protocol, not a class. A census shows that as simply absent from the fired set.
+//
+// Compiled out of release entirely -- not merely silenced. If it expanded to a dispatch_once
+// around a no-op log, release would still pay for 173 statics and 173 one-time blocks to
+// produce nothing. Floor is compared with the plain-integer YTL_LVL_* macros, never the enum:
+// the preprocessor cannot see enum values and would silently take every branch (see YTLLog.h's
+// own trap note).
+#if YTL_LOG_FLOOR >= YTL_LVL_DEBUG
+#define YTLFIRE(cls, sel) \
+    do { static dispatch_once_t _ytlFireOnce; \
+         dispatch_once(&_ytlFireOnce, ^{ YTLLogD(YTLCatHooks, @"FIRE %s %s", cls, sel); }); \
+    } while (0)
+#else
+#define YTLFIRE(cls, sel) ((void)0)
+#endif
