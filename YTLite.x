@@ -4612,9 +4612,7 @@ static NSURL *ytlStageImageForSharing(NSURL *sourceURL, NSData *data) {
     vc.startIndex = MAX(0, MIN((NSInteger)full.count - 1, index));
     vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
     vc.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
-#if defined(YTL_POST_DEBUG)
     YTLLogI(YTLCatPost, @"presenting gallery: %lu image(s), index %ld, from %@", (unsigned long)full.count, (long)vc.startIndex, NSStringFromClass([host class]));
-#endif
     [host presentViewController:vc animated:YES completion:nil];
 }
 
@@ -4804,9 +4802,7 @@ static NSURL *ytlStageImageForSharing(NSURL *sourceURL, NSData *data) {
 }
 
 - (void)showSaveResult:(BOOL)success error:(NSError *)error {
-#if defined(YTL_POST_DEBUG)
     YTLLogI(YTLCatPost, @"viewer save success=%d error=%@", success, error.localizedDescription ?: @"(none)");
-#endif
     NSString *msg = success ? LOC(@"Saved") : [NSString stringWithFormat:LOC(@"%@: %@"), LOC(@"Error"), error.localizedDescription];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:nil message:msg preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
@@ -4941,9 +4937,7 @@ static void ytlPresentGallery(NSURL *tapped, UIViewController *host) {
     } else {
         [all addObject:([NSURL URLWithString:tappedNorm] ?: tapped)];
     }
-#if defined(YTL_POST_DEBUG)
     YTLLogD(YTLCatPost, @"gallery: group=%lu total=%lu index=%ld", (unsigned long)group.count, (unsigned long)all.count, (long)idx);
-#endif
     [YTLImageViewer presentWithURLs:all index:idx from:host];
 }
 
@@ -5029,7 +5023,11 @@ static id ytlInjectPostActions(id actions, UIView *fromView, id entry) {
     if (!ytlBool(@"postManager") || ![actions isKindOfClass:[NSArray class]]) return actions;
     id container = ytlPostContainerForAnchorView(fromView);
     NSURL *URL = container ? ytlPostImageURLInNode((ASDisplayNode *)container, 0) : nil;
-#if defined(YTL_POST_DEBUG)
+// Declared under the SAME condition as the line that reads it. It used to be YTL_POST_DEBUG,
+// which matched its old YTLDBG consumer exactly -- but YTLLogD is gated on the log floor, and
+// FLAG_DEBUG=1 raises that floor without defining YTL_POST_DEBUG. The two conditions drifted
+// apart the moment the log call was migrated, and only the flag build noticed.
+#if YTL_LOG_FLOOR >= YTL_LVL_DEBUG
     NSString *via = URL ? @"container" : @"entry";   // which source resolved it (for the trace below)
 #endif
     if (!URL) URL = ytlPostImageURLFromEntry(entry);                  // Posts-detail / Community fallback
