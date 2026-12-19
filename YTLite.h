@@ -99,6 +99,10 @@ static inline NSInteger ytlIntTraced(NSString *key) {
 @interface YTPivotBarViewController ()
 @property (nonatomic, weak, readwrite) YTAppViewControllerImpl *parentViewController;
 - (void)selectItemWithPivotIdentifier:(id)pivotIndentifier;
+// Both verified present on 21.36.6. They turn "select a tab" from fire-and-forget into
+// something checkable: does the tab exist, and did the selection actually take.
+- (id)pivotBarItemForIdentifier:(id)identifier;
+- (NSString *)selectedPivotIdentifier;
 @end
 
 @interface YTPivotBarItemView : UIView

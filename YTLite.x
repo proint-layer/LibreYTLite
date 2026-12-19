@@ -5473,19 +5473,45 @@ static id ytlInjectPostActions(id actions, UIView *fromView, id entry) {
 %end
 
 // Startup Tab
+// Select a pivot tab, and SAY SO when it does not work. selectItemWithPivotIdentifier: returns
+// void and fails silently on an identifier with no tab, so without this a retired browse ID
+// presents as "the startup-tab setting does nothing" and nothing anywhere names the cause.
+// Both verifying selectors were checked against the 21.36.6 method map before being used here.
+static void ytlSelectPivot(YTPivotBarViewController *bar, NSString *want, NSString *why) {
+    if (!want) return;
+    if ([bar respondsToSelector:@selector(pivotBarItemForIdentifier:)] && ![bar pivotBarItemForIdentifier:want]) {
+        YTLLogW(YTLCatCore, @"DRIFT %@: no pivot tab '%@' on this build -- YouTube retired or "
+                            @"renamed that browse ID; the tab setting will appear to do nothing", why, want);
+        return;                       // selecting it would be a no-op anyway
+    }
+    [bar selectItemWithPivotIdentifier:want];
+    if ([bar respondsToSelector:@selector(selectedPivotIdentifier)]) {
+        NSString *got = [bar selectedPivotIdentifier];
+        if (got && ![got isEqualToString:want])
+            YTLLogW(YTLCatCore, @"%@: asked for '%@' but the bar settled on '%@'", why, want, got);
+        else
+            YTLLogI(YTLCatCore, @"%@: selected '%@'", why, want);
+    }
+}
+
 BOOL isTabSelected = NO;
 %hook YTPivotBarViewController
 - (void)viewDidAppear:(BOOL)animated { YTLFIRE("YTPivotBarViewController", "viewDidAppear:");
     %orig;
 
     if (!isTabSelected && !ytlBool(@"shortsOnlyMode")) {
+        // Server browse IDs. All five are present in 21.36.6, but YouTube does retire tabs
+        // (FElibrary became "You" on some builds) and the selection call is fire-and-forget:
+        // hand it an identifier with no matching tab and it silently does nothing, which looks
+        // exactly like "the startup-tab setting is broken" with nothing naming the cause.
         NSArray *pivotIdentifiers = @[@"FEwhat_to_watch", @"FEexplore", @"FEshorts", @"FEsubscriptions", @"FElibrary"];
-        [self selectItemWithPivotIdentifier:pivotIdentifiers[ytlClampIndex(ytlInt(@"pivotIndex"), pivotIdentifiers.count)]];
+        NSString *want = pivotIdentifiers[ytlClampIndex(ytlInt(@"pivotIndex"), pivotIdentifiers.count)];
+        ytlSelectPivot(self, want, @"startup tab");
         isTabSelected = YES;
     }
 
     if (ytlBool(@"shortsOnlyMode")) {
-        [self selectItemWithPivotIdentifier:@"FEshorts"];
+        ytlSelectPivot(self, @"FEshorts", @"shorts-only mode");
         [self.parentViewController hidePivotBar];
     }
 }
