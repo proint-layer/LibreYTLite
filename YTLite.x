@@ -238,6 +238,10 @@ static void ytlDumpRawImageURLs(NSString *s) {
 
 // Scans a feed elementRenderer's raw EML bytes for a multi-image post's image URLs and
 // caches the group. Cheap-gated on the post-image markers so most renderers are skipped.
+// Defined with the gallery code far below; declared here because the post-capture hooks above
+// need it and moving it would drag its whole neighbourhood with it.
+static BOOL ytlDescIsPost(NSString *desc);
+
 static void ytlScanAndCacheImages(NSData *data) {
     if (data.length == 0 || data.length > 600000) return;
     // Cheap pre-filter so most elements never get converted to a string. See
@@ -4202,8 +4206,21 @@ static void genImageFromLayer(CALayer *layer, UIColor *backgroundColor, void (^c
 
             NSMutableArray *allObjects = self.supernodes.allObjects;
             for (ELMContainerNode *containerNode in allObjects) {
-                if ([containerNode.description containsString:@"id.ui.backstage.original_post"] && text) {
+                // ytlDescIsPost, NOT a bare "original_post" match. The helper knows FOUR
+                // container spellings across two YouTube eras; this site knew one. It was already
+                // wired into the gesture-attachment path and never into the capture paths, so the
+                // long-press attached fine and then had nothing to copy -- which is exactly the
+                // "Copy post text does nothing" report.
+                //
+                // Do NOT try to confirm which spelling is live with a strings dump of the binary:
+                // ALL FOUR are absent from 21.36.6, including the one YouTube supposedly added,
+                // and yet the image path matches at runtime. These identifiers arrive in the
+                // server's EML payload and are built into the node description at runtime, so a
+                // static string test says nothing about them in either direction. I ran exactly
+                // that test and briefly believed it. The Warn below is what actually tells you.
+                if (ytlDescIsPost(containerNode.description) && text) {
                     containerNode.copiedComment = text;
+                    YTLLogD(YTLCatPost, @"post text captured (%lu chars)", (unsigned long)text.length);
                     break;
                 }
             }
@@ -4222,7 +4239,7 @@ static void genImageFromLayer(CALayer *layer, UIColor *backgroundColor, void (^c
 
         NSMutableArray *allObjects = displayNode.supernodes.allObjects;
         for (ELMContainerNode *containerNode in allObjects) {
-            if ([containerNode.description containsString:@"id.ui.backstage.original_post"]) {
+            if (ytlDescIsPost(containerNode.description)) {   // same stale identifier as above
                 containerNode.copiedURL = URL;
                 break;
             }
@@ -5204,10 +5221,20 @@ static id ytlInjectPostActions(id actions, UIView *fromView, id entry) {
         }]];
     }
 
+    // Say something when there is nothing to copy. The old handler was `if (text) { copy }` with
+    // no else, so once the container identifier drifted this row became a button that did
+    // *nothing at all* -- no toast, no log, no clue. The feature was dead for a whole YouTube
+    // release and the only symptom was a user saying "I can't copy text in posts". A silent
+    // failure is the expensive kind; a Warn here names the drift the moment it happens again.
     [sheetController addAction:[%c(YTActionSheetAction) actionWithTitle:LOC(@"CopyPostText") iconImage:YTImageNamed(@"yt_outline_message_bubble_right_24pt") style:0 handler:^ {
-        if (text) {
+        if (text.length) {
             [UIPasteboard generalPasteboard].string = text;
+            YTLLogI(YTLCatPost, @"copied post text (%lu chars)", (unsigned long)text.length);
             [[%c(YTToastResponderEvent) eventWithMessage:LOC(@"Copied") firstResponder:containerNode.closestViewController] send];
+        } else {
+            YTLLogW(YTLCatPost, @"copy post text: nothing captured -- the post container identifier "
+                                @"probably drifted again; check ytlDescIsPost against the live node description");
+            [[%c(YTToastResponderEvent) eventWithMessage:LOC(@"NothingToCopy") firstResponder:containerNode.closestViewController] send];
         }
     }]];
 
@@ -5228,9 +5255,13 @@ static id ytlInjectPostActions(id actions, UIView *fromView, id entry) {
         YTDefaultSheetController *sheetController = [%c(YTDefaultSheetController) sheetControllerWithParentResponder:nil];
 
         [sheetController addAction:[%c(YTActionSheetAction) actionWithTitle:LOC(@"CopyCommentText") iconImage:YTImageNamed(@"yt_outline_message_bubble_right_24pt") style:0 handler:^ {
-            if (comment) {
+            if (comment.length) {        // same silent-no-op shape as the post path above
                 [UIPasteboard generalPasteboard].string = comment;
+                YTLLogI(YTLCatPost, @"copied comment text (%lu chars)", (unsigned long)comment.length);
                 [[%c(YTToastResponderEvent) eventWithMessage:LOC(@"Copied") firstResponder:containerNode.closestViewController] send];
+            } else {
+                YTLLogW(YTLCatPost, @"copy comment text: nothing captured -- id.ui.comment_cell may have drifted");
+                [[%c(YTToastResponderEvent) eventWithMessage:LOC(@"NothingToCopy") firstResponder:containerNode.closestViewController] send];
             }
         }]];
 
