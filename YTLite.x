@@ -5770,11 +5770,33 @@ static NSURL *newCoverURL(NSURL *originalURL) {
 @end
 @interface YTAccountScopedCommandResponderEvent : NSObject @end
 
-%hook ELMController
-// The concrete ObjC command object is observable one layer down at YTELMDispatcher
-// (dispatchCommand:), which ELMTrace.x traces; here we can only confirm the path fired.
-- (void)handleCommand:(const void *)command { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand (fired)"); %orig; }
-- (void)handleCommand:(const void *)command additionalSenderState:(void *)state { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand+state (fired)"); %orig; }
+// ELMController is a PROTOCOL, not a class -- re/ELM_RE.md said so on line 79 and we hooked it
+// as a class anyway. There is no ELMController among the binary's 33406 classes, so Logos emitted
+// a hook that could never bind and the entire step-0 ELM trace sat dead, looking correct in
+// source the whole time. Exactly what AGENTS.md section 8 means by "it compiled, so nobody asked".
+//
+// Four classes implement the protocol and all four carry both selectors, so trace all four and
+// name which one fired -- one global choke point does not exist here.
+// The command crosses the C++/ObjC boundary as a const void *: declaring it (id) and messaging
+// it crashes. Do not "fix" the type.
+%hook ELMComponent
+- (void)handleCommand:(const void *)command { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand ELMComponent"); %orig; }
+- (void)handleCommand:(const void *)command additionalSenderState:(void *)state { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand+state ELMComponent"); %orig; }
+%end
+
+%hook ELMNodeController
+- (void)handleCommand:(const void *)command { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand ELMNodeController"); %orig; }
+- (void)handleCommand:(const void *)command additionalSenderState:(void *)state { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand+state ELMNodeController"); %orig; }
+%end
+
+%hook ELMReference
+- (void)handleCommand:(const void *)command { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand ELMReference"); %orig; }
+- (void)handleCommand:(const void *)command additionalSenderState:(void *)state { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand+state ELMReference"); %orig; }
+%end
+
+%hook ELMViewHostController
+- (void)handleCommand:(const void *)command { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand ELMViewHostController"); %orig; }
+- (void)handleCommand:(const void *)command additionalSenderState:(void *)state { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand+state ELMViewHostController"); %orig; }
 %end
 
 %hook YTCommandResponderEvent
