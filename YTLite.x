@@ -5283,20 +5283,33 @@ static id ytlInjectPostActions(id actions, UIView *fromView, id entry) {
     // Its question — "does ytlDescIsPost() still match these cells?" — is long settled, so it's
     // retired. The menu-path probes in ytlInjectPostActions are the signal now.
 
-    NSArray *gesturesInfo = @[
-        @{@"selector": @"savePFP:", @"text": @"ELMImageNode-View", @"key": @(ytlBool(@"saveProfilePhoto"))},
-        @{@"selector": @"commentManager:", @"text": @"id.ui.comment_cell", @"key": @(ytlBool(@"commentManager"))}
-    ];
-
-    for (NSDictionary *gestureInfo in gesturesInfo) {
-        SEL selector = NSSelectorFromString(gestureInfo[@"selector"]);
-
-        if ([gestureInfo[@"key"] boolValue] && [desc containsString:gestureInfo[@"text"]]) {
-            UILongPressGestureRecognizer *longPress = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:selector];
-            ytlConfigureLongPress(longPress);
-            [self addGestureRecognizer:longPress];
-            break;
-        }
+    // This was a two-row table of {selector-name, identifier, flag} walked with
+    // NSSelectorFromString. For two entries the indirection bought nothing and cost something
+    // real: it hid the comment identifier from tools/idlint.py, which can only see a literal
+    // handed straight to containsString:. So this attach site matched the ONE spelling
+    // "id.ui.comment_cell" while the capture site that feeds it (search copiedComment) went
+    // through ytlDescIsComment and its three. Different predicates for the two halves of one
+    // feature: drift the identifier and the gesture quietly stops attaching, the capture
+    // matcher is then never called on that cell, and the drift alarm built for exactly this
+    // never fires. That is how "Copy post text" died for a whole release.
+    //
+    // Note the two identifiers are NOT the same kind of thing, which is why only one gets a
+    // matcher. "ELMImageNode-View" is ASDK's runtime-generated backing-view class name -- ours,
+    // client-side, and no server change can rename it. "id.ui.comment_cell" is server-delivered
+    // EML and drifts on YouTube's schedule.
+    //
+    // At most one gesture attaches and the profile photo wins: that was the old loop's `break`,
+    // kept deliberately.
+    if (ytlBool(@"saveProfilePhoto") && [desc containsString:@"ELMImageNode-View"]) {
+        UILongPressGestureRecognizer *longPress =
+            [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(savePFP:)];
+        ytlConfigureLongPress(longPress);
+        [self addGestureRecognizer:longPress];
+    } else if (ytlBool(@"commentManager") && ytlDescIsComment(desc)) {
+        UILongPressGestureRecognizer *longPress =
+            [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(commentManager:)];
+        ytlConfigureLongPress(longPress);
+        [self addGestureRecognizer:longPress];
     }
 
     // Community post: attach the long-press action menu (Open Image / Save / Copy). We
@@ -5439,7 +5452,8 @@ static id ytlInjectPostActions(id actions, UIView *fromView, id entry) {
                 YTLLogI(YTLCatPost, @"copied comment text (%lu chars)", (unsigned long)comment.length);
                 [[%c(YTToastResponderEvent) eventWithMessage:LOC(@"Copied") firstResponder:containerNode.closestViewController] send];
             } else {
-                YTLLogW(YTLCatPost, @"copy comment text: nothing captured -- id.ui.comment_cell may have drifted");
+                YTLLogW(YTLCatPost, @"copy comment text: nothing captured -- the cell matched "
+                                    @"ytlDescIsComment at attach time but nothing was stored for it");
                 [[%c(YTToastResponderEvent) eventWithMessage:LOC(@"NothingToCopy") firstResponder:containerNode.closestViewController] send];
             }
         }]];
