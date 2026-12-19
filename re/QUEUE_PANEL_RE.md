@@ -385,3 +385,58 @@ simplification the first version of this note guessed at and could not justify.
 **Do not remove them before the device confirms it.** The order is: seed, verify native advance
 with `queuePaddles` OFF and `nativeQueue` ON, and only then delete. Removing our fallback on the
 strength of a code read would leave no working advance at all if the read is wrong.
+
+---
+
+## CORRECTION 2 — the installer was destructive (found 2026-12-20, from the full decompile)
+
+The previous section got the *shape* right (seed a shell, contents rebuild themselves) and the
+*installer* wrong. `-[YTQueueController replacePlaylistFromPlaylistPanel:]` @ `0x1016e35c8` is
+the only writer of `_playlistPanel` (ivar `0x110`), which is what made it look like the way in.
+Reading the body is what settles it:
+
+```c
+// line 3571 of the decompile -- NO guard above it, no condition
+objc_stub::clearQueueAndNotifyObservers_(param_1,0);
+...
+*(ID *)(param_1 + 0x110) = param_3;                    // _playlistPanel = your panel
+...
+objc_stub::addItemsFromPlaylistPanel_response_atIndex_ignoreSelectedProperty_notifyObservers_
+    (param_1,param_3,0,0,0,0);                         // refill the queue FROM that panel
+```
+
+So it is clear-then-refill-from-the-panel. Hand it an **empty** shell, as our seed did, and the
+net effect is **wipe the queue and add nothing back** — taking the now-playing video with it.
+Shipped in 4.9.25 and never caught, because the device test for it had not run yet.
+
+Two further facts from the same read, both load-bearing:
+
+- **Line 3658 sets the stored panel's `contentsArray` to nil** immediately before notifying.
+  YouTube *deliberately* keeps the stored panel contentless; `fullPlaylistPanelRenderer` rebuilds
+  contents on demand from `playbackQueueItems`. That is independent confirmation of F2 — the
+  stored panel is a metadata shell by design, not an oversight we are working around.
+- **Line 3659–3660** ends with `[[_observerManager dispatcher] queueController:self
+  didReplacePlaylistWithPlaylistPanel:panel]`, and `YTPlaylistPanelController` implements that
+  callback (`0x1016d0b58`). It is how the panel controller learns a playlist exists, so setting
+  the ivar alone is not enough.
+
+### What we do instead
+
+There is **no `setPlaylistPanel:`** on the class (checked against the full method map), so:
+
+1. `setValue:forKey:@"playlistPanel"` — KVC finds no setter and falls through to the `_playlistPanel`
+   ivar. By **name**, not offset: a rename throws and gets logged, where an offset poke would
+   silently corrupt the neighbouring ivar (`_currentPlaylistID` sits at `0x38`, `_totalVideosCount`
+   at `0x130`).
+2. Verify it stuck, then fire the observer callback by hand — the one part of YouTube's path we
+   actually want, without the clear.
+
+**Lesson, and it is the same one as the ELM `const void *`:** the selector that writes the ivar you
+want is not automatically the call you should make. Read what else it does first. A call graph will
+happily tell you "this is the only writer" and that fact, on its own, is a trap.
+
+### Still CR, not DEV
+
+Everything above is read from the binary. Two decompilers agreeing is one independent *reading*,
+not independent *evidence*. The device log is what moves it: look for
+`native-queue: seeded playlist panel (was nil) and notified observers`, then GATE2/4/5.
