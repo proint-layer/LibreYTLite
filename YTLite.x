@@ -1940,6 +1940,12 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 - (void)setPlaylistPanelRenderer:(id)renderer;
 // YTQueueController's OWN insert. It owns the observers, so going through it notifies them.
 - (void)insertQueueItems:(NSArray *)items atIndex:(unsigned long long)index;
+// The observer fan-out. -[YTQueueController replacePlaylistFromPlaylistPanel:] ends by calling
+// [[_observerManager dispatcher] queueController:self didReplacePlaylistWithPlaylistPanel:panel],
+// and YTPlaylistPanelController is one of those observers -- that callback is how the panel
+// controller learns a playlist exists at all.
+- (id)dispatcher;
+- (void)queueController:(id)qc didReplacePlaylistWithPlaylistPanel:(id)panel;
 // The panel's REAL data source. -[YTPlaylistPanelController playlistPanelRenderer] ignores its own
 // _playlistPanelRenderer ivar and reads this instead; replacePlaylistFromPlaylistPanel: is the one
 // and only writer of it in the whole binary. See re/QUEUE_PANEL_RE.md.
@@ -2498,9 +2504,8 @@ static void ytlNativeQueueAdopt(id itemsController) {
 static void ytlNativeQueueSeedPanel(id controller) {
     if (!ytlBool(@"nativeQueue")) return;
     id<YTLNativeQueueChain> qc = (id<YTLNativeQueueChain>)controller;
-    if (![qc respondsToSelector:@selector(playlistPanel)] ||
-        ![qc respondsToSelector:@selector(replacePlaylistFromPlaylistPanel:)]) {
-        YTLLogW(YTLCatQueue, @"native-queue: no playlistPanel/replacePlaylistFromPlaylistPanel: on %@ "
+    if (![qc respondsToSelector:@selector(playlistPanel)]) {
+        YTLLogW(YTLCatQueue, @"native-queue: no playlistPanel on %@ "
                              @"-- YouTube moved the panel's data source; re-run the RE in re/QUEUE_PANEL_RE.md",
                 NSStringFromClass([controller class]));
         return;
@@ -2516,8 +2521,37 @@ static void ytlNativeQueueSeedPanel(id controller) {
             return;
         }
         id shell = [[cls alloc] init];
-        [qc replacePlaylistFromPlaylistPanel:shell];
-        YTLLogI(YTLCatQueue, @"native-queue: seeded empty playlist panel (was nil) -- panel can now render");
+
+        // DO NOT use replacePlaylistFromPlaylistPanel: here. It is the obvious way in and it is a
+        // trap: at 0x1016e35c8 it calls clearQueueAndNotifyObservers: UNCONDITIONALLY (no guard,
+        // line 3571 of the decompile), stores your panel, then refills the queue *from that panel*.
+        // Hand it an empty shell and the net effect is "wipe the queue, add nothing" -- taking the
+        // now-playing video with it. All we ever wanted is the _playlistPanel ivar non-nil; the
+        // clear-and-refill is collateral damage. Cost me a shipped build to find by reading it.
+        //
+        // KVC by NAME, not by offset: there is no setPlaylistPanel: anywhere on the class, so
+        // setValue:forKey: falls through to the _playlistPanel ivar. If YouTube renames it this
+        // throws and we log it, instead of an offset poke quietly corrupting a neighbouring ivar.
+        [(id)qc setValue:shell forKey:@"playlistPanel"];
+        if (![qc playlistPanel]) {
+            YTLLogW(YTLCatQueue, @"native-queue: KVC set of playlistPanel did not stick "
+                                 @"-- the ivar was probably renamed; re-run re/QUEUE_PANEL_RE.md");
+            return;
+        }
+
+        // Setting the ivar alone leaves the panel controller ignorant. Replicate the ONE part of
+        // YouTube's own path we actually want (0x1016e3659): tell the observers.
+        id om = [(id)qc valueForKey:@"observerManager"];
+        id<YTLNativeQueueChain> disp = [om respondsToSelector:@selector(dispatcher)]
+                                     ? (id<YTLNativeQueueChain>)[om dispatcher] : nil;
+        if ([disp respondsToSelector:@selector(queueController:didReplacePlaylistWithPlaylistPanel:)]) {
+            [disp queueController:qc didReplacePlaylistWithPlaylistPanel:shell];
+            YTLLogI(YTLCatQueue, @"native-queue: seeded playlist panel (was nil) and notified observers");
+        } else {
+            // Ivar is set, so the paddle and the renderer work; only the live view may lag.
+            YTLLogW(YTLCatQueue, @"native-queue: seeded panel but no observer dispatcher "
+                                 @"-- panel may not rebuild until the next queue change");
+        }
     } @catch (NSException *e) {
         YTLLogE(YTLCatQueue, @"native-queue: seeding the playlist panel threw %@ -- %@", e.name, e.reason);
     }
@@ -2528,8 +2562,8 @@ static void ytlNativeQueueSeedPanel(id controller) {
 static void ytlNativeQueueControllerReady(id controller, NSString *why) {
     gYTLQueueController = controller;
     YTLLogD(YTLCatQueue, @"native-queue: %@", why);
-    // Order is not negotiable: seeding replaces the queue, so it has to happen while the queue is
-    // still empty -- i.e. before the flush puts anything in it.
+    // Seed before the flush. This is no longer destructive (see ytlNativeQueueSeedPanel), but the
+    // panel should exist before items land so the observers have something to render into.
     ytlNativeQueueSeedPanel(controller);
     ytlNativeQueueFlush(@"queue-controller ready");
 }
