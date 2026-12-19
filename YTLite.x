@@ -864,6 +864,25 @@ static void ytlStartPiPNow(void) {
             if ([description containsString:shortsToRemove[i]]) { shortsHit = (NSInteger)i; break; }
         static YTLFragStats shortsStats;
         ytlFragmentNote(&shortsStats, YTLCatShorts, @"hide-shorts", shortsToRemove, shortsHit, 200);
+        // DRIFT: a Shorts shelf we have stopped recognising. The window watch above says "0/200
+        // matched" eventually; this says WHICH spelling replaced ours, the first time one shows up.
+        //
+        // The family signal has to be narrow here or it cries wolf, which is worse than silence
+        // because you then stop reading it. "shorts" appears in plenty of video titles and those
+        // are in the description too -- so the test is not "mentions shorts", it is "has an EML
+        // filename token containing short", which user text does not produce. We hand that token
+        // to the report rather than the whole description, so a shelf carrying several .eml names
+        // can't get the wrong one quoted back at us.
+        //
+        // Gate FIRST. This is a per-element feed path; a regex on every element is not a cost a
+        // release build should pay before anyone has asked a question.
+        if (shortsHit < 0 && ytlLogEnabled(YTLLogLevelWarn, YTLCatShorts)) {
+            NSRange r = [description rangeOfString:@"[a-z0-9_]*short[a-z0-9_]*\\.eml"
+                                           options:NSRegularExpressionSearch | NSCaseInsensitiveSearch];
+            if (r.location != NSNotFound)
+                ytlDriftWarn(YTLCatShorts, @"a Shorts shelf",
+                             [description substringWithRange:r], @"hideShorts");
+        }
         // The history* exclusion is applied AFTER the watch on purpose: a shelf we matched and
         // then spared is still evidence the fragment is alive, which is what the watch is for.
         if (shortsHit >= 0 && ![description containsString:@"history*"]) return nil;
