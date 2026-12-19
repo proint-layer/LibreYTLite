@@ -9,7 +9,7 @@ static NSString *const kDefaultsSuiteName = @"com.dvntm.ytlite";
 // ("show me only ads") is one obvious filter.
 static const char *const kYTLLogCatNames[YTLCatCount] = {
     "core", "ads", "queue", "pip", "post",
-    "menu", "share", "shorts", "player", "settings", "sideload",
+    "menu", "share", "shorts", "player", "settings", "sideload", "hooks",
 };
 
 static const char *const kYTLLogLevelNames[] = { "OFF", "ERR", "WRN", "INF", "DBG", "TRC" };

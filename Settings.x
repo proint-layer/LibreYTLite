@@ -25,7 +25,7 @@ static NSString *GetCacheSize() {
 
 // Settings — flat list (older YouTube)
 %hook YTAppSettingsPresentationData
-+ (NSArray *)settingsCategoryOrder {
++ (NSArray *)settingsCategoryOrder { YTLFIRE("YTAppSettingsPresentationData", "settingsCategoryOrder");
     NSArray *order = %orig;
     NSMutableArray *mutableOrder = [order mutableCopy];
     NSUInteger insertIndex = [order indexOfObject:@(1)];
@@ -38,7 +38,7 @@ static NSString *GetCacheSize() {
 // Settings — grouped list (YouTube 21.x+); orderedGroups returns YTSettingsGroupData objects,
 // each with an orderedCategories array of NSNumbers inside.
 %hook YTAppSettingsGroupPresentationData
-+ (NSArray *)orderedGroups {
++ (NSArray *)orderedGroups { YTLFIRE("YTAppSettingsGroupPresentationData", "orderedGroups");
     NSArray *groups = %orig;
     for (id group in groups) {
         NSArray *categories = ytlSafeValueForKey(group, @"_orderedCategories", @"settingsUI", YTL_SITE);
@@ -56,13 +56,13 @@ static NSString *GetCacheSize() {
 %end
 
 %hook YTSettingsSectionController
-- (void)setSelectedItem:(NSUInteger)selectedItem {
+- (void)setSelectedItem:(NSUInteger)selectedItem { YTLFIRE("YTSettingsSectionController", "setSelectedItem:");
     if (selectedItem != NSNotFound) %orig;
 }
 %end
 
 %hook YTSettingsCell
-- (void)layoutSubviews {
+- (void)layoutSubviews { YTLFIRE("YTSettingsCell", "layoutSubviews");
     %orig;
 
     BOOL isYTLite = [self.accessibilityIdentifier isEqualToString:@"YTLiteSectionItem"];
@@ -692,7 +692,7 @@ static NSString *GetCacheSize() {
 
 }
 
-- (void)updateSectionForCategory:(NSUInteger)category withEntry:(id)entry {
+- (void)updateSectionForCategory:(NSUInteger)category withEntry:(id)entry { YTLFIRE("YTSettingsSectionItemManager", "updateSectionForCategory:withEntry:");
     if (category == YTLiteSection) {
         [self updateYTLiteSectionWithEntry:entry];
         return;

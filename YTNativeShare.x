@@ -22,6 +22,7 @@
 #include <UIKit/UIActivityViewController.h>
 
 #import "../YouTubeHeader/YTUIUtils.h"
+#import "Utils/YTLLog.h"   // YTLFIRE
 
 #import "../protobuf/objectivec/GPBDescriptor.h"
 #import "../protobuf/objectivec/GPBMessage.h"
@@ -73,7 +74,7 @@ static inline NSString* extractIdWithFormat(GPBUnknownFieldSet *fields, NSIntege
 }
 
 %hook ELMPBShowActionSheetCommand
-- (void)executeWithCommandContext:(id)_context handler:(id)_handler {
+- (void)executeWithCommandContext:(id)_context handler:(id)_handler { YTLFIRE("ELMPBShowActionSheetCommand", "executeWithCommandContext:handler:");
     if (!ytlBool(@"nativeShare"))
         return %orig;
 
