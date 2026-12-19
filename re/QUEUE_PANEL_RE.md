@@ -330,3 +330,58 @@ The first lesson in this file was "read the decision". The correction needed a s
 three device rounds of forcing it true — and a dead button each time — because the gate was never
 the blocker. The blocker was one nil ivar two classes away, and it was visible the moment the
 *getter* was read instead of assumed to be a getter.
+
+## The same nil also explains the "next paddle plays a recommendation" bug
+
+This was reported as a separate complaint — *"I click add next or last and click the next paddle on
+the player and it plays next recommended instead of next in queue"* — and treated as a separate
+problem. It is the same nil.
+
+`-[YTQueueController advanceToNextWithAutoplay:isPlaybackControllerInternalTransition:unplayableVideoID:]`
+(0x1016e0c74) tests `_playlistPanel` as its **first act**, before it looks at anything else:
+
+```objc
+- (void)advanceToNextWithAutoplay:(BOOL)autoplay
+    isPlaybackControllerInternalTransition:(BOOL)internal
+                         unplayableVideoID:(NSString *)unplayableVideoID {
+    if (_playlistPanel == nil) {              // ldr x8,[x21,#0x110]; cbz -> loc_1016e0cd4
+        _autoplayOnLoad = YES;                // strb w8,[x21,#0x58]
+        return;                               // b loc_1016e0e2c (the epilogue)
+    }
+    if (unplayableVideoID) { [self handleAutoplayForUnplayableVideoID:unplayableVideoID]; return; }
+
+    NSUInteger next = [self nextNavigableVideoIndexWithAutoplay:autoplay];
+    if (next < [_queueItemsController count])
+        [self checkVideoRendererAndMaybePlayItemAtIndex:next ...];   // loc_1016e0e18: play the queued item
+    else if (_autoExtendPlaybackQueueEnabled)
+        ... [_queueAutoplayController autoplayItems] ...             // recommended
+}
+```
+
+Both branch targets were verified rather than assumed: `loc_1016e0e18` is the call to
+`checkVideoRendererAndMaybePlayItemAtIndex:autoplay:isPlaybackControllerInternalTransition:`, and
+`loc_1016e0e2c` is the release / stack-check / epilogue sequence, i.e. a plain return.
+
+So with `_playlistPanel` nil the advance path **never consults the queue at all**. It sets
+`_autoplayOnLoad = YES` and returns, and the next load autoplays a recommendation. The queue items
+are sitting right there in `_queueItemsController`, correctly inserted, and the code never reaches
+the line that would read them.
+
+**One nil ivar, three symptoms**, all previously chased as separate bugs:
+
+| symptom | mechanism |
+|---|---|
+| panel never appears | `[nil copy]` -> nil renderer -> collection VC never built |
+| forced gate gives a dead `playlist_fab_view` | gate opened in front of a nil renderer |
+| next paddle plays a recommendation | `advanceToNext...` bails at its first test, sets `_autoplayOnLoad` |
+
+### Consequence for `queuePaddles`
+
+Our paddle hijack and the `playbackControllerDidFinishPlayback:` auto-advance exist because native
+advance appeared to be dead. The code says it is not dead — it is short-circuited by the nil. If
+seeding the panel restores native advance, both become redundant and can go, which is the
+simplification the first version of this note guessed at and could not justify.
+
+**Do not remove them before the device confirms it.** The order is: seed, verify native advance
+with `queuePaddles` OFF and `nativeQueue` ON, and only then delete. Removing our fallback on the
+strength of a code read would leave no working advance at all if the read is wrong.
