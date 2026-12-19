@@ -294,3 +294,28 @@ What DOESN'T work — the wall:
   **Shipped the modal sheet (with native-style cells) instead.** Revisit only if we ever solve
   building ELM element renderers by hand (§2) — which remains the root blocker across all three of
   these "native surface" attempts (cells, playlist panel, engagement panel).
+
+## TRAP: `ELMController` is a PROTOCOL. Do not `%hook` it.
+
+Line 79 below says `-[<ELMController> handleCommand:]` and the angle brackets are the whole
+story — it is `@protocol ELMController`, implemented by four classes. YTLite nevertheless carried
+`%hook ELMController` for the step-0 trace. There is no class of that name among the binary's
+33406 classes, so Logos emitted a hook that bound to nothing and **the entire ELM trace was dead
+while looking perfectly correct in source**. Nobody questioned it because it compiled.
+
+This is the third time the same mistake has been found in this tweak: `MLPIPController` was also
+a protocol hooked as a class (removed at 21.36.6), and that one was additionally *defended* on
+the strength of a `strings` hit — which was the protocol name. Hook one of the concrete
+implementors instead, and hook all of them if you want full coverage:
+
+| implements `<ELMController>` | `handleCommand:` | `handleCommand:additionalSenderState:` |
+|---|---|---|
+| `ELMComponent` | yes | yes |
+| `ELMNodeController` | yes | yes |
+| `ELMReference` | yes | yes |
+| `ELMViewHostController` | yes | yes |
+
+**Check before hooking:** a name in a `strings` dump, a header, or an existing hook proves
+nothing. Confirm it is an `@interface` in a class-dump, or look it up in the class map
+(`~/.local/share/ytlite-re/classes.tsv`). A protocol and a class can share a name and only one
+of them is hookable.
