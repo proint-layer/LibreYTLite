@@ -191,3 +191,142 @@ Three device rounds went into testing inputs that `shouldShowPlaylist` does not 
 of disassembly named the one it does. **When behaviour depends on a decision inside someone else's
 code, read the decision.** Device rounds are for confirming what the code says, not for guessing
 what it might say — and the binary and r2 were available the whole time.
+
+---
+
+# CORRECTION (2026-12-19): the panel builds itself from the queue. One nil ivar blocks it.
+
+**The "not worth constructing" verdict above is wrong.** It was reached by reading the
+presentation side (`YTPlaylistPanelCollectionViewController` and friends) and concluding we would
+have to build the panel's contents ourselves. We do not. YouTube builds them, from our queue
+items, with its own converter. The whole feature is blocked on a single ivar being nil.
+
+This was found by reading the procedures instead of their signatures, with two indexes built from
+the Mach-O ObjC metadata (see "Tooling" below) that make any method readable by name in seconds.
+
+## The data chain, read from the code
+
+`-[YTPlaylistPanelController playlistPanelRenderer]` (0x1016d0760) **never reads its own
+`_playlistPanelRenderer` ivar (0x30)**. That ivar is a decoy. It reads the queue controller:
+
+```objc
+- (YTIPlaylistPanelRenderer *)playlistPanelRenderer {
+    p = [_queueController playlistPanel];                  // _playlistPanel, ivar 0x110
+    [p setLocalCurrentIndex:[_queueController nowPlayingIndex] + [self offsetForHeaderItem]];
+    [p setCurrentIndex:     [_queueController nowPlayingIndex] + [self offsetForHeaderItem]];
+    [p setTotalVideos:      [_queueController totalVideosCount]];
+    return [_queueController playlistPanel];               // tail call
+}
+
+- (YTIPlaylistPanelRenderer *)fullPlaylistPanelRenderer {  // 0x1016d0824
+    copy = [[self playlistPanelRenderer] copy];
+    [copy setContentsArray:
+        [self playlistPanelContentsArrayFromQueueItems:[_queueController playbackQueueItems]]];
+    return copy;
+}
+```
+
+Read that second one again: **the panel's contents are built from `[_queueController
+playbackQueueItems]`** — the very array our native-queue insert populates — by YouTube's own
+`playlistPanelContentsArrayFromQueueItems:`. No server response is involved. We never needed to
+synthesize panel content, and we never needed to impersonate a watch-next response.
+
+## The one thing that is nil
+
+`_playlistPanel` (`YTQueueController` ivar 0x110) is written in **exactly one place**:
+`-[YTQueueController replacePlaylistFromPlaylistPanel:]` (0x1016e35c8, `str x0, [x19, #0x110]`).
+
+The *add* path does not write it. `addItemsFromPlaylistPanel:response:atIndex:…` contains no store
+to 0x110, and neither does the `insertQueueItems:atIndex:` route we currently use. So for a
+singleton watch our inserts populate `playbackQueueItems` and leave `_playlistPanel` nil, and the
+chain dies on the first hop:
+
+```
+[queueController playlistPanel]          -> nil
+[panelController playlistPanelRenderer]  -> messages nil, returns nil
+[panelController fullPlaylistPanelRenderer] -> [nil copy] = nil
+                                             -> setContentsArray: on nil = no-op
+                                             -> nil renderer
+                                             -> collection VC never built
+```
+
+**This explains every symptom we chased for days**, and each one is now accounted for rather than
+merely consistent:
+
+| observed on device | cause |
+|---|---|
+| insertion works, `count 0 -> 1 -> 2 -> 3` | the add path populates `playbackQueueItems`, which is a different ivar |
+| forcing `shouldShowPlaylist` summons a **dead** `playlist_fab_view` | the gate opened; there is no renderer behind it |
+| panel's collection VC never built for a singleton | nil renderer, so nothing to build from |
+
+## `shouldShowPlaylist`, in full
+
+Re-read with ivars named (0x1016cebdc). The earlier note had the gate right; this is the rest:
+
+```objc
+- (BOOL)shouldShowPlaylist {
+    BOOL isRQ = [MDXFeatureFlags.sharedInstance isPlaylistPerfectionQueueEnabled]
+                  ? [_playlistID hasPrefix:@"RQ"] : NO;     // "RQ" = remote/cast queue
+    BOOL mdxActive = NO;
+    BOOL ok = (_playlistEngagementPanelSupportedRenderers != nil) && !isRQ;
+    if (_playlistEngagementPanelSupportedRenderers != nil && isRQ)
+        mdxActive = [[<MDX> sessionManager] hasActiveSession];
+    if (ok || mdxActive) return YES;
+    return [<singleton 0x101912e08> isFiniteQueueMode];     // fallback, previously unseen
+}
+```
+
+`_playlistEngagementPanelSupportedRenderers` (0xa0) is derived from the watch-next response by the
+class method `+playlistEngagementPanelSupportedRenderersWithWatchNextResponse:` (0x1016cda18).
+
+## The shape of the fix
+
+`_playlistPanel` only has to **exist**. It does not have to contain our videos — `fullPlaylistPanelRenderer`
+overwrites `contentsArray` from the live queue items on every call. So an empty
+`YTIPlaylistPanelRenderer` seeded once is sufficient, which is a far smaller and more durable
+intervention than building panel contents.
+
+Ordering matters, and so does the one hazard here: `replacePlaylistFromPlaylistPanel:` is the only
+writer, and it *replaces* the queue (`loadPlaylistPanel:` wraps it and is likewise destructive —
+it bails on a nil copy, then replaces, reloads shuffle state, resets continuations and the
+prefetch counter, and updates the lock screen). **Seed before inserting, while the queue is still
+empty**, never after — seeding afterwards would wipe the items we just added.
+
+Two ivars gate the visible feature, and both are now reachable:
+1. `_playlistPanel` non-nil — seed an empty renderer via `replacePlaylistFromPlaylistPanel:`.
+2. `_playlistEngagementPanelSupportedRenderers` non-nil — or the `isFiniteQueueMode` fallback.
+
+**Unverified on device.** This is a code read, not an observation; §8 of AGENTS.md applies and it
+stays a hypothesis until a log line shows the panel populated.
+
+## Tooling that made this readable (scratchpad, not committed)
+
+`ipsw macho info --objc` gives ivars in order but no offsets, and the binary is stripped of
+`OBJC_IVAR_$_` symbols, so decompiled field accesses are bare `*(x + 0xa0)`. Two scripts walk the
+Mach-O ObjC metadata directly and fix that:
+
+- **ivar map** — `__objc_classlist` -> `class_t.data` (+0x20) -> `class_ro_t.ivars` (+48) ->
+  `ivar_list_t`, reading each `ivar_t.offset`. 83,086 ivars / 13,482 classes.
+- **method map** — same walk to `class_ro_t.baseMethods` (+32), plus the metaclass via `isa` for
+  class methods. 298,971 methods / 32,606 classes, each with its IMP address — so any method can
+  be disassembled **by name** with no whole-binary analysis pass.
+
+Both were validated against addresses derived independently by r2 days earlier
+(`shouldShowPlaylist` = 0x1016cebdc, `updatePlaylistPanelContents:` = 0x101310e58, and
+`_playlistEngagementPanelSupportedRenderers` = 0xa0). All three matched.
+
+Two traps worth keeping:
+- The binary uses **chained fixups**: pointer fields in `__DATA` are not raw vaddrs. A
+  `DYLD_CHAINED_PTR_64` rebase packs the target into the low 36 bits as an offset from the image
+  base, with bit 63 meaning bind rather than rebase. Read them naively and every class name is garbage.
+- Method lists come in **two encodings**. iOS 14+ uses "small" lists (entsize flag 0x80000000):
+  three int32 offsets relative to each field's own address, and the name field points to a selector
+  *reference*, not the string. Handle only the classic 24-byte form and you silently get nothing.
+
+## Method lesson, second pass
+
+The first lesson in this file was "read the decision". The correction needed a second one:
+**read the data path too, not just the gate.** Knowing what `shouldShowPlaylist` tested bought
+three device rounds of forcing it true — and a dead button each time — because the gate was never
+the blocker. The blocker was one nil ivar two classes away, and it was visible the moment the
+*getter* was read instead of assumed to be a getter.
