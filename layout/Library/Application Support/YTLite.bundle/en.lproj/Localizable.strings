@@ -281,3 +281,4 @@
 /* Error toast layout, e.g. "Error: Photos access denied". Separate so a
    locale can reorder or repunctuate it. */
 "%@: %@" = "%@: %@";
+"NothingToCopy" = "Nothing to copy";
