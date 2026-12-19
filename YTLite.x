@@ -22,15 +22,6 @@
 #import "YTLite.h"
 #import <CommonCrypto/CommonDigest.h>
 
-#if defined(YTL_POST_DEBUG)
-#import <os/log.h>
-// NSLog redacts dynamic %@/%s as <private>; os_log with %{public}@ prints them.
-static void ytlDbg(NSString *s) { os_log(OS_LOG_DEFAULT, "[YTLITE] %{public}@", s); }
-#define YTLDBG(...) ytlDbg([NSString stringWithFormat:__VA_ARGS__])
-#else
-#define YTLDBG(...)
-#endif
-
 static UIImage *YTImageNamed(NSString *imageName) {
     return [UIImage imageNamed:imageName inBundle:[NSBundle mainBundle] compatibleWithTraitCollection:nil];
 }
@@ -43,10 +34,10 @@ static UIImage *YTImageNamed(NSString *imageName) {
 static UIImage *ytlMenuIcon(NSArray<NSString *> *names, NSString *sfFallback) {
     for (NSString *n in names) {
         UIImage *img = YTImageNamed(n);
-        if (img) { YTLDBG(@"menu-icon: '%@' %@", n, NSStringFromCGSize(img.size)); return img; }
+        if (img) { YTLLogD(YTLCatMenu, @"menu-icon: '%@' %@", n, NSStringFromCGSize(img.size)); return img; }
     }
     UIImage *sf = [UIImage systemImageNamed:sfFallback];
-    YTLDBG(@"menu-icon: SF '%@' %@", sfFallback, sf ? NSStringFromCGSize(sf.size) : @"nil");
+    YTLLogD(YTLCatMenu, @"menu-icon: SF '%@' %@", sfFallback, sf ? NSStringFromCGSize(sf.size) : @"nil");
     return sf;
 }
 
@@ -310,7 +301,7 @@ static void ytlScanAndCacheImages(NSData *data) {
 #endif
     if (found.count >= 2) {
         ytlRecordImageGroupsSplitByPost(s, found);
-        YTLDBG(@"cached image group: %lu", (unsigned long)found.count);
+        YTLLogD(YTLCatPost, @"cached image group: %lu", (unsigned long)found.count);
         // NB this is the PRE-split total for the whole element; the POSTSPLIT line beside it
         // reports how many per-post groups were actually cached. Labelling this "cached group
         // of N" was misleading once the splitter landed.
@@ -1225,7 +1216,7 @@ static NSBundle *ytlInnertubeResourcesBundle(void) {
 #ifdef YTL_DEBUG_BUILD
     if (image && !yoodle) {
         UIImage *cropped = ytlDebugCropLogo(image);
-        YTLDBG(@"debug-logo: crop %.0fx%.0f -> %.0fx%.0f (rescale %d->1)",
+        YTLLogD(YTLCatCore, @"debug-logo: crop %.0fx%.0f -> %.0fx%.0f (rescale %d->1)",
                image.size.width, image.size.height, cropped.size.width, cropped.size.height, rescaling);
         return %orig(cropped, YES, NO);
     }
@@ -1293,7 +1284,7 @@ static NSString *ytlVideoIDFromLibreURL(NSURL *url) {
 @end
 %hook YTAppDelegate
 - (BOOL)application:(UIApplication *)application openURL:(NSURL *)url sourceApplication:(NSString *)sourceApplication annotation:(id)annotation {
-    YTLDBG(@"openURL(legacy): scheme=%@ url=%@", url.scheme, url.absoluteString);
+    YTLLogD(YTLCatCore, @"openURL(legacy): scheme=%@ url=%@", url.scheme, url.absoluteString);
     if ([url.scheme.lowercaseString isEqualToString:@"libreyt"]) {
         // libreyt://pip -- force-start PiP on the current player. Must be checked BEFORE
         // ytlVideoIDFromLibreURL, whose last resort is "treat the host as a video id" and would
@@ -1312,13 +1303,13 @@ static NSString *ytlVideoIDFromLibreURL(NSURL *url) {
             NSUserActivity *act = [[NSUserActivity alloc] initWithActivityType:NSUserActivityTypeBrowsingWeb];
             act.webpageURL = [NSURL URLWithString:watch];
             BOOL handled = [self application:application continueUserActivity:act restorationHandler:^(NSArray<id<UIUserActivityRestoring>> *r){}];
-            YTLDBG(@"open-in-app: %@ -> continueUserActivity %@ handled=%d", url.absoluteString, watch, handled);
+            YTLLogD(YTLCatCore, @"open-in-app: %@ -> continueUserActivity %@ handled=%d", url.absoluteString, watch, handled);
             if (handled) return YES;
             NSURL *native = [NSURL URLWithString:[@"vnd.youtube://" stringByAppendingString:vid]];
-            YTLDBG(@"open-in-app: fallback -> %@", native.absoluteString);
+            YTLLogW(YTLCatCore, @"open-in-app: fallback -> %@", native.absoluteString);
             if (native) return %orig(application, native, sourceApplication, annotation);
         }
-        YTLDBG(@"open-in-app: no video id in %@", url.absoluteString);
+        YTLLogW(YTLCatCore, @"open-in-app: no video id in %@", url.absoluteString);
         return NO;
     }
     return %orig;
@@ -1624,7 +1615,7 @@ static void ytlPipEvent(NSString *event) {
 // the app backgrounded, same as its autoplay does. `responder` should be something live in
 // the chain (hand it the player VC when you have one). openURL stays as a last-ditch fallback.
 static void ytlPlayVideoID(NSString *videoID, id responder) {
-    if (!videoID.length) { YTLDBG(@"play: bail -- empty id"); return; }
+    if (!videoID.length) { YTLLogW(YTLCatQueue, @"play: bail -- empty id"); return; }
     gYTLExpectingQueueLoad = YES; // this navigation is queue-driven; keep the session engaged
     YTICommand *cmd = [%c(YTICommand) watchNavigationEndpointWithVideoID:videoID];
     // YouTube dispatches the command by walking the responder chain with -parentResponder, so the
@@ -1639,14 +1630,14 @@ static void ytlPlayVideoID(NSString *videoID, id responder) {
         id top = [%c(YTUIUtils) topViewControllerForPresenting];
         responder = [top respondsToSelector:@selector(parentResponder)] ? top : nil;
     }
-    YTLDBG(@"play: vid=%@ cmd=%d responder=%@ activePlayer=%d", videoID, cmd != nil, [responder class], gYTLPlayer != nil);
+    YTLLogD(YTLCatQueue, @"play: vid=%@ cmd=%d responder=%@ activePlayer=%d", videoID, cmd != nil, [responder class], gYTLPlayer != nil);
     if (cmd && responder) {
         [[%c(YTCommandResponderEvent) eventWithCommand:cmd entry:nil sendClick:YES firstResponder:responder] send];
-        YTLDBG(@"play: sent watch-nav command");
+        YTLLogI(YTLCatQueue, @"play: sent watch-nav command");
         return;
     }
     NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"vnd.youtube://%@", videoID]];
-    YTLDBG(@"play: no cmd/responder -> openURL %@ canOpen=%d", url, url ? [[UIApplication sharedApplication] canOpenURL:url] : 0);
+    YTLLogW(YTLCatQueue, @"play: no cmd/responder -> openURL %@ canOpen=%d", url, url ? [[UIApplication sharedApplication] canOpenURL:url] : 0);
     if (url && [[UIApplication sharedApplication] canOpenURL:url])
         [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
 }
@@ -2800,7 +2791,7 @@ static void ytlLatchPanel(id panel) {
 // (Removed dead setPaidContentWithPlayerData: -- that selector moved to the inline-muted overlay
 // class in 21.x; noPromotionCards is handled by the didInsertPlayerOverlay: identity check below.)
 - (void)playerOverlayProvider:(YTPlayerOverlayProvider *)provider didInsertPlayerOverlay:(YTPlayerOverlay *)overlay {
-    YTLDBG(@"TRACE overlay.insert  %@", [overlay overlayIdentifier]);
+    YTLLogT(YTLCatPlayer, @"TRACE overlay.insert  %@", [overlay overlayIdentifier]);
     if ([[overlay overlayIdentifier] isEqualToString:@"player_overlay_paid_content"] && ytlBool(@"noPromotionCards")) return;
     %orig;
 }
@@ -2983,7 +2974,7 @@ void autoSkipShorts(YTPlayerViewController *self, YTSingleVideoController *video
 
     gYTLPlayer = self; // latch the live player so the queue knows a video is open
     NSString *vid = self.contentVideoID;
-    YTLDBG(@"activate: self=%p vid=%@ expecting=%d", self, vid, gYTLExpectingQueueLoad);
+    YTLLogD(YTLCatQueue, @"activate: self=%p vid=%@ expecting=%d", self, vid, gYTLExpectingQueueLoad);
     if ([vid isEqualToString:gYTLLastActiveVID]) return; // same video re-activating -- nothing to do
     gYTLLastActiveVID = [vid copy];
 
@@ -3004,7 +2995,7 @@ void autoSkipShorts(YTPlayerViewController *self, YTSingleVideoController *video
 // autoplay toggle says -- a queue you built by hand should drain even with autoplay off.
 - (void)playbackControllerDidFinishPlayback:(id)arg1 {
     %orig;
-    YTLDBG(@"finish: engaged=%d count=%lu", gYTLQueueEngaged, (unsigned long)[YTLQueueManager shared].count);
+    YTLLogD(YTLCatQueue, @"finish: engaged=%d count=%lu", gYTLQueueEngaged, (unsigned long)[YTLQueueManager shared].count);
     // Only advance while the session is engaged with the queue (see gYTLQueueEngaged) -- so
     // exiting mid-queue and later finishing an unrelated video doesn't get hijacked.
     if (!ytlBool(@"enableQueue") || !gYTLQueueEngaged || ![YTLQueueManager shared].count) return;
@@ -3302,20 +3293,20 @@ static id ytlUnwrapMenuItem(id wrapper, NSString **matchedOut) {
 static void ytlDumpMenuRenderers(id renderers) {
 #if defined(YTL_POST_DEBUG)
     if (![renderers isKindOfClass:[NSArray class]]) return;
-    YTLDBG(@"menu-dump: ---- %lu row(s) ----", (unsigned long)[renderers count]);
+    YTLLogT(YTLCatMenu, @"menu-dump: ---- %lu row(s) ----", (unsigned long)[renderers count]);
     NSUInteger i = 0;
     for (id wrapper in renderers) {
         NSString *matched = nil;
         id item = ytlUnwrapMenuItem(wrapper, &matched);
         int icon = ytlMenuIconType(item);
         if (icon >= 0) {
-            YTLDBG(@"menu-dump: [%lu] icon=%d text=%@ case=%@", (unsigned long)i, icon,
+            YTLLogT(YTLCatMenu, @"menu-dump: [%lu] icon=%d text=%@ case=%@", (unsigned long)i, icon,
                    ytlMenuItemText(item), matched);
         } else {
             // No readable icon: say so and show the raw protobuf so the row is still identifiable.
             NSString *d = [(item ?: wrapper) description];
             if (d.length > 400) d = [[d substringToIndex:400] stringByAppendingString:@"…"];
-            YTLDBG(@"menu-dump: [%lu] icon=?  case=%@ raw=%@", (unsigned long)i, matched ?: @"(unknown)", d);
+            YTLLogT(YTLCatMenu, @"menu-dump: [%lu] icon=?  case=%@ raw=%@", (unsigned long)i, matched ?: @"(unknown)", d);
         }
         i++;
     }
@@ -3388,9 +3379,9 @@ static void ytlCacheNativeQueueIcon(id renderer) {
     UIImage *img = nil;
     if ([icon respondsToSelector:@selector(iconImageWithSelected:)]) img = [icon iconImageWithSelected:NO];
     if (!img && [icon respondsToSelector:@selector(iconImageWithColor:)]) img = [icon iconImageWithColor:UIColor.labelColor];
-    if (!img) { YTLDBG(@"queue-icon: type=%d rendered NO image", type); return; }
+    if (!img) { YTLLogW(YTLCatMenu, @"queue-icon: type=%d rendered NO image", type); return; }
     gYTLNativeQueueIcons[@(type)] = img;
-    YTLDBG(@"queue-icon: cached type=%d size=%@", type, NSStringFromCGSize(img.size));
+    YTLLogD(YTLCatMenu, @"queue-icon: cached type=%d size=%@", type, NSStringFromCGSize(img.size));
 }
 
 // Native image for one of our rows, falling back to the old name/SF path. "Play last" is passed
@@ -3413,7 +3404,7 @@ static BOOL ytlSuppressNativeQueueRow(id renderer) {
     // Log the KILL, not just the candidates. A suppressed row leaves no trace of its own -- the
     // menu-dump prints the renderers going IN, so a successful removal looks identical to a hook
     // that never ran. This line is the difference between "verified" and "assumed".
-    YTLDBG(@"queue-row: SUPPRESSED icon=%d text=%@", ytlMenuIconType(renderer), ytlMenuItemText(renderer));
+    YTLLogI(YTLCatMenu, @"queue-row: SUPPRESSED icon=%d text=%@", ytlMenuIconType(renderer), ytlMenuItemText(renderer));
     return YES;
 }
 
@@ -3421,7 +3412,7 @@ static BOOL ytlSuppressNativeQueueRow(id renderer) {
 // YT 21.x renamed YTMenuItemVisibilityHandler -> ...HandlerImpl (same method).
 %hook YTMenuItemVisibilityHandlerImpl
 - (BOOL)shouldShowServiceItemRenderer:(YTIMenuConditionalServiceItemRenderer *)renderer {
-    YTLDBG(@"menu-item: service    icon=%d text=%@ cls=%@",
+    YTLLogT(YTLCatMenu, @"menu-item: service    icon=%d text=%@ cls=%@",
            ytlMenuIconType(renderer), ytlMenuItemText(renderer), [renderer class]);
     BOOL show;
     if (ytlBool(@"removePlayNext") && renderer.icon.iconType == YT_QUEUE_PLAY_NEXT) show = NO;
@@ -3436,7 +3427,7 @@ static BOOL ytlSuppressNativeQueueRow(id renderer) {
 // callbacks "Add to queue" arrives on, and an unlogged callback is how a dead hook ships.
 // Selector confirmed on YTMenuItemVisibilityHandlerImpl in the 21.36.6 class-dump.
 - (BOOL)shouldShowNavigationItemRenderer:(id)renderer {
-    YTLDBG(@"menu-item: navigation icon=%d text=%@ cls=%@",
+    YTLLogT(YTLCatMenu, @"menu-item: navigation icon=%d text=%@ cls=%@",
            ytlMenuIconType(renderer), ytlMenuItemText(renderer), [renderer class]);
     BOOL show = ytlSuppressNativeQueueRow(renderer) ? NO : %orig;
     [gYTLMenuVisibility addObject:@(show)];
@@ -3794,7 +3785,7 @@ static NSUInteger ytlQueueRowInsertIndex(id renderers, NSUInteger fallback) {
     NSUInteger conditionals = 0;
     for (id w in renderers) if (ytlRendererIsConditional(w)) conditionals++;
     if (conditionals != gYTLMenuVisibility.count) {
-        YTLDBG(@"queue-slot: DESYNC %lu conditional renderer(s) vs %lu recorded -- appending",
+        YTLLogW(YTLCatMenu, @"queue-slot: DESYNC %lu conditional renderer(s) vs %lu recorded -- appending",
                (unsigned long)conditionals, (unsigned long)gYTLMenuVisibility.count);
         return fallback;
     }
@@ -3803,12 +3794,12 @@ static NSUInteger ytlQueueRowInsertIndex(id renderers, NSUInteger fallback) {
         BOOL conditional = ytlRendererIsConditional(w);
         BOOL survived = conditional ? [gYTLMenuVisibility[cursor++] boolValue] : YES;
         if (ytlIsNativeQueueRow(ytlUnwrapMenuItem(w, NULL))) {
-            YTLDBG(@"queue-slot: first native queue row -> action index %lu", (unsigned long)actionIdx);
+            YTLLogD(YTLCatMenu, @"queue-slot: first native queue row -> action index %lu", (unsigned long)actionIdx);
             return actionIdx;
         }
         if (survived) actionIdx++;
     }
-    YTLDBG(@"queue-slot: no native queue row in this menu -- appending");
+    YTLLogD(YTLCatMenu, @"queue-slot: no native queue row in this menu -- appending");
     return fallback;
 }
 
@@ -3823,7 +3814,7 @@ static void ytlDumpMenuActions(NSArray *actions) {
         // nothing, so the open question is whether the identifier is simply not assigned yet at
         // actionsForRenderers: time (it demonstrably IS set later, since the sheet-level removal
         // dict keys on it) or lives somewhere else on the action.
-        YTLDBG(@"menu-action: [%lu] cls=%@ ivar=%@ prop=%@ title=%@", (unsigned long)i++, [a class],
+        YTLLogT(YTLCatMenu, @"menu-action: [%lu] cls=%@ ivar=%@ prop=%@ title=%@", (unsigned long)i++, [a class],
                ytlSafeValueForKey(a, @"_accessibilityIdentifier", @"enableQueue", YTL_SITE),
                [a respondsToSelector:@selector(accessibilityIdentifier)] ? [a accessibilityIdentifier] : @"(n/a)",
                ytlSafeValueForKey(a, @"title", @"enableQueue", YTL_SITE));
@@ -3930,7 +3921,7 @@ static id ytlAdoptNativeQueueRows(id actions, id renderers, NSString *videoID, i
 static id ytlInjectQueueActions(id actions, id renderers, UIView *fromView, id entry, id responder) {
     if (!ytlBool(@"enableQueue") || ![actions isKindOfClass:[NSArray class]]) return actions;
     NSString *videoID = ytlVideoIDFromMenuEntry(entry) ?: ytlVideoIDForAnchorView(fromView);
-    YTLDBG(@"menu-queue: fromView=%@ videoID=%@", [fromView class], videoID);
+    YTLLogD(YTLCatMenu, @"menu-queue: fromView=%@ videoID=%@", [fromView class], videoID);
     if (!videoID.length) return actions;   // not a video menu (comment/channel/other overflow)
 
     // Adoption first when enabled; it returns nil if it could not take over any row, and we fall
@@ -3985,7 +3976,7 @@ static id ytlInjectQueueActions(id actions, id renderers, UIView *fromView, id e
 
     NSUInteger at = ytlQueueRowInsertIndex(renderers, out.count);
     [out insertObjects:rows atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(at, rows.count)]];
-    YTLDBG(@"menu-queue: inserted %lu row(s) at %lu (contains=%d count=%lu total=%lu)",
+    YTLLogI(YTLCatMenu, @"menu-queue: inserted %lu row(s) at %lu (contains=%d count=%lu total=%lu)",
            (unsigned long)rows.count, (unsigned long)at, [q contains:videoID],
            (unsigned long)q.count, (unsigned long)out.count);
     ytlDumpMenuActions(out);
@@ -4262,7 +4253,7 @@ static void ytlDumpRecognizers(UIView *view, NSString *tag) {
                     if (target) [targets appendFormat:@"%@ ", NSStringFromClass([target class])];
                 }
             } @catch (__unused id e) {}
-            YTLDBG(@"recognizer[%@] L%d %@ name=%@ enabled=%d state=%ld view=%@ targets=[%@]",
+            YTLLogT(YTLCatPost, @"recognizer[%@] L%d %@ name=%@ enabled=%d state=%ld view=%@ targets=[%@]",
                    tag, level, NSStringFromClass([gr class]), gr.name ?: @"(nil)",
                    gr.isEnabled, (long)gr.state, NSStringFromClass([v class]), targets);
         }
@@ -4585,7 +4576,7 @@ static NSURL *ytlStageImageForSharing(NSURL *sourceURL, NSData *data) {
     vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
     vc.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
 #if defined(YTL_POST_DEBUG)
-    YTLDBG(@"presenting gallery: %lu image(s), index %ld, from %@", (unsigned long)full.count, (long)vc.startIndex, NSStringFromClass([host class]));
+    YTLLogI(YTLCatPost, @"presenting gallery: %lu image(s), index %ld, from %@", (unsigned long)full.count, (long)vc.startIndex, NSStringFromClass([host class]));
 #endif
     [host presentViewController:vc animated:YES completion:nil];
 }
@@ -4777,7 +4768,7 @@ static NSURL *ytlStageImageForSharing(NSURL *sourceURL, NSData *data) {
 
 - (void)showSaveResult:(BOOL)success error:(NSError *)error {
 #if defined(YTL_POST_DEBUG)
-    YTLDBG(@"viewer save success=%d error=%@", success, error.localizedDescription ?: @"(none)");
+    YTLLogI(YTLCatPost, @"viewer save success=%d error=%@", success, error.localizedDescription ?: @"(none)");
 #endif
     NSString *msg = success ? LOC(@"Saved") : [NSString stringWithFormat:LOC(@"%@: %@"), LOC(@"Error"), error.localizedDescription];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:nil message:msg preferredStyle:UIAlertControllerStyleAlert];
@@ -4797,7 +4788,7 @@ static NSURL *ytlStageImageForSharing(NSURL *sourceURL, NSData *data) {
     // no bytes (the preview resolved but the full-res fetch has not landed yet).
     id item = ytlStageImageForSharing(sourceURL, data) ?: image;
     if (!item) return;
-    YTLDBG(@"viewer share: item=%@ name=%@", [item class],
+    YTLLogD(YTLCatPost, @"viewer share: item=%@ name=%@", [item class],
            [item isKindOfClass:[NSURL class]] ? [(NSURL *)item lastPathComponent] : @"(UIImage, unnamed)");
     UIActivityViewController *av = [[UIActivityViewController alloc] initWithActivityItems:@[item] applicationActivities:nil];
     av.popoverPresentationController.sourceView = self.shareButton;
@@ -4914,7 +4905,7 @@ static void ytlPresentGallery(NSURL *tapped, UIViewController *host) {
         [all addObject:([NSURL URLWithString:tappedNorm] ?: tapped)];
     }
 #if defined(YTL_POST_DEBUG)
-    YTLDBG(@"gallery: group=%lu total=%lu index=%ld", (unsigned long)group.count, (unsigned long)all.count, (long)idx);
+    YTLLogD(YTLCatPost, @"gallery: group=%lu total=%lu index=%ld", (unsigned long)group.count, (unsigned long)all.count, (long)idx);
 #endif
     [YTLImageViewer presentWithURLs:all index:idx from:host];
 }
@@ -5011,7 +5002,7 @@ static id ytlInjectPostActions(id actions, UIView *fromView, id entry) {
     [out addObject:[%c(YTActionSheetAction) actionWithTitle:@"Open Image" iconImage:YTImageNamed(@"yt_outline_image_24pt") style:0 handler:^{ ytlPresentGallery(URL, host); }]];
     [out addObject:[%c(YTActionSheetAction) actionWithTitle:LOC(@"SaveCurrentImage") iconImage:YTImageNamed(@"yt_outline_image_24pt") style:0 handler:^{ downloadImageFromURL(host, URL, YES); }]];
     [out addObject:[%c(YTActionSheetAction) actionWithTitle:LOC(@"CopyCurrentImage") iconImage:YTImageNamed(@"yt_outline_library_image_24pt") style:0 handler:^{ downloadImageFromURL(host, URL, NO); }]];
-    YTLDBG(@"menu-post: appended Open/Save/Copy via=%@ url=%@", via, URL);
+    YTLLogD(YTLCatMenu, @"menu-post: appended Open/Save/Copy via=%@ url=%@", via, URL);
     return out;
 }
 
@@ -5571,48 +5562,50 @@ static NSArray *ytlCleanPasteboardItems(NSArray<NSDictionary<NSString *, id> *> 
 
 %hook _UIConcretePasteboard
 - (void)setString:(NSString *)string {
-    YTLDBG(@"PB setString: %lu chars", (unsigned long)string.length);
+    YTLLogT(YTLCatShare, @"PB setString: %lu chars", (unsigned long)string.length);
     %orig(ytlStringStripSi(string));
 }
 - (void)setObjects:(NSArray *)objects {
-    YTLDBG(@"PB setObjects: %lu item(s)", (unsigned long)objects.count);
+    YTLLogT(YTLCatShare, @"PB setObjects: %lu item(s)", (unsigned long)objects.count);
     if (!ytlBool(@"noShareChunk") || objects.count == 0) return %orig;
     NSMutableArray *out = [NSMutableArray arrayWithCapacity:objects.count];
     for (id o in objects) [out addObject:ytlCleanPasteboardValue(o)];
     %orig(out);
 }
 - (void)setStrings:(NSArray<NSString *> *)strings {
-    YTLDBG(@"PB setStrings: %lu item(s)", (unsigned long)strings.count);
+    YTLLogT(YTLCatShare, @"PB setStrings: %lu item(s)", (unsigned long)strings.count);
     if (!ytlBool(@"noShareChunk") || strings.count == 0) return %orig;
     NSMutableArray *out = [NSMutableArray arrayWithCapacity:strings.count];
     for (NSString *s in strings) [out addObject:ytlStringStripSi(s)];
     %orig(out);
 }
 - (void)setURL:(NSURL *)url {
-    YTLDBG(@"PB setURL: %@", url.host);          // host only -- the path can carry anything
+    YTLLogT(YTLCatShare, @"PB setURL: %@", url.host);          // host only -- the path can carry anything
     %orig((NSURL *)ytlCleanPasteboardValue(url));
 }
 - (void)setURLs:(NSArray<NSURL *> *)urls {
-    YTLDBG(@"PB setURLs: %lu item(s)", (unsigned long)urls.count);
+    YTLLogT(YTLCatShare, @"PB setURLs: %lu item(s)", (unsigned long)urls.count);
     if (!ytlBool(@"noShareChunk") || urls.count == 0) return %orig;
     NSMutableArray *out = [NSMutableArray arrayWithCapacity:urls.count];
     for (NSURL *u in urls) [out addObject:ytlCleanPasteboardValue(u)];
     %orig(out);
 }
 - (void)setValue:(id)value forPasteboardType:(NSString *)pasteboardType {
-    YTLDBG(@"PB setValue:(%@) forType:%@", value, pasteboardType);
+    // Type only, never the value: this is whatever the user copied. The audit that fixed the
+    // other setters missed these three; same rule applies.
+    YTLLogT(YTLCatShare, @"PB setValue: forType:%@", pasteboardType);
     %orig(ytlCleanPasteboardValue(value), pasteboardType);
 }
 - (void)setData:(NSData *)data forPasteboardType:(NSString *)pasteboardType {
-    YTLDBG(@"PB setData(len=%lu) forType:%@", (unsigned long)data.length, pasteboardType);
+    YTLLogT(YTLCatShare, @"PB setData(len=%lu) forType:%@", (unsigned long)data.length, pasteboardType);
     %orig((NSData *)ytlCleanPasteboardValue(data), pasteboardType);
 }
 - (void)setItems:(NSArray<NSDictionary<NSString *, id> *> *)items {
-    YTLDBG(@"PB setItems: %@", items);
+    YTLLogT(YTLCatShare, @"PB setItems: %lu item(s)", (unsigned long)items.count);
     %orig(ytlCleanPasteboardItems(items));
 }
 - (void)setItems:(NSArray<NSDictionary<NSString *, id> *> *)items options:(NSDictionary *)options {
-    YTLDBG(@"PB setItems:options: %@", items);
+    YTLLogT(YTLCatShare, @"PB setItems:options: %lu item(s)", (unsigned long)items.count);
     %orig(ytlCleanPasteboardItems(items), options);
 }
 %end
@@ -5711,16 +5704,16 @@ static NSURL *newCoverURL(NSURL *originalURL) {
 %hook ELMController
 // The concrete ObjC command object is observable one layer down at YTELMDispatcher
 // (dispatchCommand:), which ELMTrace.x traces; here we can only confirm the path fired.
-- (void)handleCommand:(const void *)command { YTLDBG(@"TRACE elm.handleCommand (fired)"); %orig; }
-- (void)handleCommand:(const void *)command additionalSenderState:(void *)state { YTLDBG(@"TRACE elm.handleCommand+state (fired)"); %orig; }
+- (void)handleCommand:(const void *)command { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand (fired)"); %orig; }
+- (void)handleCommand:(const void *)command additionalSenderState:(void *)state { YTLLogT(YTLCatCore, @"TRACE elm.handleCommand+state (fired)"); %orig; }
 %end
 
 %hook YTCommandResponderEvent
-- (void)send { YTLDBG(@"TRACE responder.send  %@", [self class]); %orig; }
+- (void)send { YTLLogT(YTLCatCore, @"TRACE responder.send  %@", [self class]); %orig; }
 %end
 
 %hook YTAccountScopedCommandResponderEvent
-- (void)send { YTLDBG(@"TRACE responder.send(acct)  %@", [self class]); %orig; }
+- (void)send { YTLLogT(YTLCatCore, @"TRACE responder.send(acct)  %@", [self class]); %orig; }
 %end
 
 %ctor {
@@ -5729,7 +5722,7 @@ static NSURL *newCoverURL(NSURL *originalURL) {
     // than relying on whichever hook happens to fire first.
     ytlLogRefreshSettings();
     YTLLogI(YTLCatCore, @"LibreYTLite %@ loaded", @(OS_STRINGIFY(TWEAK_VERSION)));
-    YTLDBG(@"YTLite loaded (debug build)");
+    YTLLogI(YTLCatCore, @"YTLite loaded (debug build)");
 
 #if defined(YTL_FLAG_DEBUG)
     // Arm the flag-crash diagnostics BEFORE any hook runs: installs the uncaught-exception
