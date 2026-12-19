@@ -1945,6 +1945,12 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 // and only writer of it in the whole binary. See re/QUEUE_PANEL_RE.md.
 - (id)playlistPanel;
 - (void)replacePlaylistFromPlaylistPanel:(id)panel;
+// Gate 4/5 observation points. fullPlaylistPanelRenderer is what actually builds the panel's
+// contents from the queue; ATN is where a nil panel silently diverts playback to autoplay.
+- (id)fullPlaylistPanelRenderer;
+- (id)contentsArray;
+- (NSUInteger)nextNavigableVideoIndexWithAutoplay:(BOOL)autoplay;
+- (id)queueItemsController;
 // YTQueueControllerObserver -- the callbacks YouTube itself sends when a queue changes.
 - (void)videosWillBeInsertedInQueueController:(id)qc;
 - (void)queueController:(id)qc didInsertVideoCount:(NSUInteger)count atIndex:(NSUInteger)index;
@@ -2348,7 +2354,12 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
         // twice.
         if (viaController) {
             gYTLNativeQueueNotified = YES;    // YouTube did it; don't double-report
-            YTLLogI(YTLCatQueue, @"native-queue: inserted via YTQueueController -- observers notified by YouTube");
+            // GATE 2. The count is the claim: "inserted" without it is an assertion, with it is
+            // evidence. A reader who sees this line and then an empty panel knows the break is
+            // downstream of the queue array, which is the whole point of numbering these.
+            YTLLogI(YTLCatQueue, @"native-queue: GATE2 inserted via YTQueueController, count %lu -> %lu"
+                                 @" -- observers notified by YouTube",
+                    (unsigned long)before, (unsigned long)after);
         } else {
             ytlNativeQueueDeliverNotification(@"append");   // no-ops until the panel is up
         }
@@ -2659,6 +2670,43 @@ static void ytlLatchPanel(id panel) {
     if (s) ytlNativeQueueControllerReady(s, @"queue controller latched (restorable)");
     return s;
 }
+
+// GATE 5 -- the paddle bug lives in %orig, and this is the only place to see it decide.
+//
+// advanceToNextWithAutoplay: reads _playlistPanel FIRST. Finding it nil it sets _autoplayOnLoad
+// and returns, never reaching the line that would read the queue -- which is exactly why "add to
+// queue" followed by the next paddle plays a recommendation instead. Signature confirmed against
+// the binary (v32@0:8B16B20@24) rather than guessed; a wrong one here is a hook that never fires.
+//
+// Log the panel state and BOTH values that pick the branch, so a wrong outcome says which branch
+// ran. "It played the wrong video" is not a finding; "panel=nil so it never consulted a queue of
+// 3" is.
+- (void)advanceToNextWithAutoplay:(BOOL)autoplay
+      isPlaybackControllerInternalTransition:(BOOL)internal
+                       unplayableVideoID:(id)unplayableVideoID {
+#if YTL_LOG_FLOOR >= YTL_LVL_INFO
+    if (ytlBool(@"nativeQueue")) {
+        @try {
+            id<YTLNativeQueueChain> me = (id<YTLNativeQueueChain>)self;
+            id panel = [me respondsToSelector:@selector(playlistPanel)] ? [me playlistPanel] : nil;
+            long next = [me respondsToSelector:@selector(nextNavigableVideoIndexWithAutoplay:)]
+                      ? (long)[me nextNavigableVideoIndexWithAutoplay:autoplay] : -1;
+            id items = [me respondsToSelector:@selector(queueItemsController)] ? [me queueItemsController] : nil;
+            long cnt = [items respondsToSelector:@selector(count)]
+                     ? (long)[(id<YTLNativeQueueChain>)items count] : -1;
+            YTLLogI(YTLCatQueue, @"native-queue: GATE5 advanceToNext panel=%@ next=%ld count=%ld "
+                                 @"autoplay=%d unplayable=%@ -> %@",
+                    panel ? @"SET" : @"nil", next, cnt, autoplay,
+                    unplayableVideoID ? @"yes" : @"no",
+                    !panel ? @"BAILS to autoplay (never reads the queue)"
+                           : (next >= 0 && cnt >= 0 && next < cnt ? @"plays queued item" : @"falls through to autoplay"));
+        } @catch (NSException *e) {
+            YTLLogW(YTLCatQueue, @"native-queue: GATE5 probe threw %@ -- %@", e.name, e.reason);
+        }
+    }
+#endif
+    %orig;
+}
 %end
 
 %hook YTQueueItemsController
@@ -2684,6 +2732,31 @@ static void ytlLatchPanel(id panel) {
     id s = %orig;
     if (s) ytlLatchPanel(s);
     return s;
+}
+
+// GATE 4 -- where the panel's contents are actually built, and from WHAT.
+//
+// %orig copies the queue controller's playlist panel and overwrites contentsArray from
+// [queueController playbackQueueItems] via YouTube's own converter. So this one line separates
+// three different bugs that all look like "no panel": never called (nothing upstream asked),
+// returned nil (our seed didn't take), or returned a renderer with contents=0 while the queue has
+// items (the conversion itself failed -- the only reading that would be evidence against F2).
+- (id)fullPlaylistPanelRenderer {
+    id r = %orig;
+#if YTL_LOG_FLOOR >= YTL_LVL_INFO
+    if (ytlBool(@"nativeQueue")) {
+        @try {
+            NSArray *arr = [r respondsToSelector:@selector(contentsArray)]
+                         ? (NSArray *)[(id<YTLNativeQueueChain>)r contentsArray] : nil;
+            YTLLogI(YTLCatQueue, @"native-queue: GATE4 fullPlaylistPanelRenderer -> %@ contents=%ld",
+                    r ? NSStringFromClass([r class]) : @"nil",
+                    [arr respondsToSelector:@selector(count)] ? (long)arr.count : -1);
+        } @catch (NSException *e) {
+            YTLLogW(YTLCatQueue, @"native-queue: GATE4 probe threw %@ -- %@", e.name, e.reason);
+        }
+    }
+#endif
+    return r;
 }
 %end
 
@@ -5686,7 +5759,6 @@ static NSURL *newCoverURL(NSURL *originalURL) {
     // than relying on whichever hook happens to fire first.
     ytlLogRefreshSettings();
     YTLLogI(YTLCatCore, @"LibreYTLite %@ loaded", @(OS_STRINGIFY(TWEAK_VERSION)));
-    YTLLogI(YTLCatCore, @"YTLite loaded (debug build)");
 
 #if defined(YTL_FLAG_DEBUG)
     // Arm the flag-crash diagnostics BEFORE any hook runs: installs the uncaught-exception
