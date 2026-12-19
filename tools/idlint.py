@@ -16,6 +16,24 @@ Risk ranking:
 
 Exit 1 if anything HIGH is outside a matcher. Not wired into the build: run it when touching
 identifier matching, or before a YouTube version bump.
+
+WHAT THIS CANNOT SEE -- read before believing a clean run.
+
+It only recognises a literal handed STRAIGHT to a comparison on one line. Put the identifier
+anywhere else and it is invisible, and both shapes have already shipped real bugs here while
+this lint reported zero:
+
+  * stored in a structure, compared later through a variable. The comment long-press carried
+    "id.ui.comment_cell" in a table walked with NSSelectorFromString, so it matched one
+    spelling while the capture site feeding it used ytlDescIsComment and its three.
+  * passed as an argument to a helper that does the comparing. Three player-button toggles
+    call findCell(node, @["id.video.remix.button"], 0), and findCell compared that with
+    containsObject: -- exact equality on a full server identifier, one per feature.
+
+A broader scan that flags every identifier-shaped literal was tried and produces ~47 hits of
+which ~90% are icon assets, SF Symbol names and URL schemes. A lint nobody can read is a lint
+nobody runs, so it was not kept. The gap is real; this note is the mitigation. When you touch
+identifier matching, grep the literal itself, do not just trust a green run here.
 """
 import re, sys, os
 
