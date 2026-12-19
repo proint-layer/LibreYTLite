@@ -65,9 +65,6 @@
 "PipReentryFixDesc" = "Works around YouTube's intermittent bug where Picture-in-Picture fails to start on a home swipe after you've returned to the app, until the video reloads. Re-arms YouTube's own PiP once the player is ready again. On by default; turn off if PiP misbehaves.";
 "PipDiagLog" = "PiP diagnostic log";
 "PipDiagLogDesc" = "Records Picture-in-Picture and app background/foreground events to a file, to catch the intermittent PiP re-entry bug without a computer. Use Export below to share the log; Clear to wipe it. Leave off unless investigating.";
-"ExportPipLog" = "Export PiP log";
-"ClearPipLog" = "Clear PiP log";
-"PipLogEmpty" = "PiP log is empty";
 "AdoptNativeQueueRows" = "Use YouTube's own queue rows (experimental)";
 "AdoptNativeQueueRowsDesc" = "Keep YouTube's \"Play next / Play last in queue\" rows exactly where they are and make them use our queue, instead of hiding them and adding our own. Experimental: if it misses, YouTube's upsell rows come back.";
 "NativeQueue" = "Use YouTube's own queue (experimental)";
@@ -276,8 +273,11 @@
 "CopyCommentAsImage" = "Copy comment as image";
 "SaveProfilePicture" = "Save profile picture";
 "CopyProfilePicture" = "Copy profile picture";
-"Cancel" = "Cancel";
 "Copied" = "Copied to clipboard";
 "Saved" = "Saved to Photos";
 "Done" = "Done";
 "Error" = "Error";
+
+/* Error toast layout, e.g. "Error: Photos access denied". Separate so a
+   locale can reorder or repunctuate it. */
+"%@: %@" = "%@: %@";
