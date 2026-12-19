@@ -240,7 +240,7 @@ static void ytlDumpRawImageURLs(NSString *s) {
     // >=2 means this element plausibly IS a multi-image post -- the case we care about.
     if (cands.count >= 2) {
         dumps++;
-        YTL_NOTE(@"POSTRAW n=%lu | %@", (unsigned long)cands.count, [cands componentsJoinedByString:@"  ||  "]);
+        YTLLogT(YTLCatPost, @"POSTRAW n=%lu | %@", (unsigned long)cands.count, [cands componentsJoinedByString:@"  ||  "]);
     }
 }
 #endif
@@ -304,7 +304,7 @@ static void ytlScanAndCacheImages(NSData *data) {
             [top addObject:[NSString stringWithFormat:@"%@x%lu", k, (unsigned long)[freq countForObject:k]]];
             if (top.count >= 18) break;
         }
-        YTL_NOTE(@"POSTSPLIT imgs=%lu toks=%@", (unsigned long)found.count,
+        YTLLogD(YTLCatPost, @"POSTSPLIT imgs=%lu toks=%@", (unsigned long)found.count,
                  [top componentsJoinedByString:@" "]);
     }
 #endif
@@ -314,12 +314,12 @@ static void ytlScanAndCacheImages(NSData *data) {
         // NB this is the PRE-split total for the whole element; the POSTSPLIT line beside it
         // reports how many per-post groups were actually cached. Labelling this "cached group
         // of N" was misleading once the splitter landed.
-        YTL_NOTE(@"POSTSCAN scanned %lu img(s) in element | first=%@", (unsigned long)found.count,
+        YTLLogD(YTLCatPost, @"POSTSCAN scanned %lu img(s) in element | first=%@", (unsigned long)found.count,
                  ytMaxResURLString(found.firstObject.absoluteString));
     } else if (found.count == 1) {
         // The bytes carried the crop marker but only ONE image URL -- i.e. the element no longer
         // holds the whole set. Distinguishes "scan broke" from "lookup key mismatched".
-        YTL_NOTE(@"POSTSCAN only 1 url | %@", ytMaxResURLString(found.firstObject.absoluteString));
+        YTLLogW(YTLCatPost, @"POSTSCAN only 1 url | %@", ytMaxResURLString(found.firstObject.absoluteString));
     }
 }
 
@@ -4864,11 +4864,11 @@ static void ytlRecordImageGroupsSplitByPost(NSString *s, NSArray<NSURL *> *found
     // so we do not regress those, but only when nothing was attributable -- a MIX means the ids
     // are present and the leftovers genuinely belong to no post.
     if (byPost.count == 0 && unowned.count >= 2) {
-        YTL_NOTE(@"POSTSPLIT fallback: no post id found, grouping %lu as one",
+        YTLLogW(YTLCatPost, @"POSTSPLIT fallback: no post id found, grouping %lu as one",
                  (unsigned long)unowned.count);
         ytlRecordImageGroup(unowned);
     } else if (byPost.count) {
-        YTL_NOTE(@"POSTSPLIT split %lu imgs into %lu post(s)%@",
+        YTLLogD(YTLCatPost, @"POSTSPLIT split %lu imgs into %lu post(s)%@",
                  (unsigned long)found.count, (unsigned long)byPost.count,
                  unowned.count ? [NSString stringWithFormat:@" (+%lu unowned)", (unsigned long)unowned.count] : @"");
     }
@@ -4904,7 +4904,7 @@ static void ytlPresentGallery(NSURL *tapped, UIViewController *host) {
     NSInteger idx = 0;
 
     NSArray<NSString *> *group = ytlImageGroupContaining(tappedNorm);
-    YTL_NOTE(@"POSTTAP group=%lu cached=%lu | tapped=%@", (unsigned long)group.count,
+    YTLLogD(YTLCatPost, @"POSTTAP group=%lu cached=%lu | tapped=%@", (unsigned long)group.count,
              (unsigned long)gYTLImageGroups.count, tappedNorm);
     if (group.count >= 2) {
         for (NSString *g in group) { NSURL *u = [NSURL URLWithString:g]; if (u) [all addObject:u]; }
