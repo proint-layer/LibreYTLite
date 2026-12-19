@@ -103,6 +103,27 @@ static BOOL ytlStringHasPostImageMarker(NSString *s) {
 // nobody has asked. These sit on per-element paths.
 typedef struct { NSUInteger total, hits; uint32_t fired; } YTLFragStats;
 
+// Pulls the identifier-looking token out of a node/element description.
+//
+// Every drift report is only as useful as the name it hands you, and a description is mostly
+// pointers and geometry that differ per instance -- so this is both what we KEY the dedup on and
+// what we PRINT. Two spellings are in play and both have to be recognised: the `id.ui.*` form
+// that backstage/comment identifiers use, and the `*.eml` filename form the feed shelves use.
+// Only the first was handled before, which meant a caller matching on an `.eml` fragment fell
+// through to its family string and reported "identifier is now 'a Shorts shelf'" -- the one thing
+// the message exists to tell you, replaced by the thing you already knew.
+static NSString *ytlIdentifierToken(NSString *desc) {
+    if (!desc) return nil;
+    NSRange r = [desc rangeOfString:@"id\\.[a-z0-9_.]+" options:NSRegularExpressionSearch];
+    if (r.location == NSNotFound)
+        r = [desc rangeOfString:@"[a-z0-9_]+\\.eml" options:NSRegularExpressionSearch];
+    return r.location == NSNotFound ? nil : [desc substringWithRange:r];
+}
+
+// Defined down in the post/comment matchers; declared here because the ad and Shorts watches in
+// this section need it too.
+static void ytlDriftWarn(YTLLogCat cat, NSString *family, NSString *desc, NSString *where);
+
 static void ytlFragmentNote(YTLFragStats *st, YTLLogCat cat, NSString *tag,
                             NSArray<NSString *> *fragments, NSInteger hitIdx, NSUInteger window) {
     if (!ytlLogEnabled(YTLLogLevelWarn, cat)) return;
@@ -5033,9 +5054,11 @@ static void ytlDriftWarn(YTLLogCat cat, NSString *family, NSString *desc, NSStri
     static dispatch_once_t once;
     dispatch_once(&once, ^{ seen = [NSMutableSet set]; });
     // The description carries pointers and geometry that differ per instance; key on the
-    // identifier-looking fragment only, or every cell logs as "new".
-    NSRange r = [desc rangeOfString:@"id.[a-z0-9_.]+" options:NSRegularExpressionSearch];
-    NSString *key = r.location == NSNotFound ? family : [desc substringWithRange:r];
+    // identifier-looking fragment only, or every cell logs as "new". Falling back to the family
+    // string means we could not find a token at all -- the report is then still worth making,
+    // but it names a family rather than a replacement spelling.
+    NSString *tok = ytlIdentifierToken(desc);
+    NSString *key = tok ?: family;
     @synchronized (seen) {
         if ([seen containsObject:key]) return;
         [seen addObject:key];
