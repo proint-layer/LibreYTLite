@@ -1969,10 +1969,7 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 - (NSUInteger)nextNavigableVideoIndexWithAutoplay:(BOOL)autoplay;
 - (id)queueItemsController;
 // YTQueueControllerObserver -- the callbacks YouTube itself sends when a queue changes.
-- (void)videosWillBeInsertedInQueueController:(id)qc;
 - (void)queueController:(id)qc didInsertVideoCount:(NSUInteger)count atIndex:(NSUInteger)index;
-- (void)numberOfItemsWillChangeInQueueController:(id)qc;
-- (void)queueController:(id)qc numberOfItemsDidChangeFrom:(NSUInteger)from to:(NSUInteger)to nowPlayingIndexChanged:(BOOL)changed;
 - (id)objectAtIndexedSubscript:(NSUInteger)idx;
 - (id)videoRenderer;
 - (id)watchNextResponse;
@@ -1981,7 +1978,7 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 - (void)updatePlaylistPanelContents:(id)contents;
 - (NSUInteger)videoIndex;
 - (BOOL)isEndOfPlaylist;
-- (BOOL)playlistEngagementPanelVisible;
+- (BOOL)isPlaylistEngagementPanelVisible;   // BOOL property: the GETTER carries the is- prefix
 @end
 
 // Minimal declarations for the two private classes we construct. Not in PoomSmart's headers, so
@@ -2170,7 +2167,7 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
                 wnext ? NSStringFromClass([wnext class]) : @"nil",
                 [p respondsToSelector:@selector(videoIndex)] ? @([p videoIndex]) : @"n/a",
                 [p respondsToSelector:@selector(isEndOfPlaylist)] ? @([p isEndOfPlaylist]) : @"n/a",
-                [p respondsToSelector:@selector(playlistEngagementPanelVisible)] ? @([p playlistEngagementPanelVisible]) : @"n/a",
+                [p respondsToSelector:@selector(isPlaylistEngagementPanelVisible)] ? @([p isPlaylistEngagementPanelVisible]) : @"n/a",
                 (unsigned long)after);
     }
     // NOW PUSH IT. Setting playlistPanelRenderer only updates the controller's own state; the
@@ -2255,15 +2252,25 @@ static void ytlNotifyQueueObservers(NSUInteger before, NSUInteger after, NSUInte
     NSUInteger count = after - before;
     @try {
         id<YTLNativeQueueChain> p = (id<YTLNativeQueueChain>)panel;
-        // Same order YouTube uses: will-change, the insert itself, then the count change.
-        if ([panel respondsToSelector:@selector(videosWillBeInsertedInQueueController:)])
-            [p videosWillBeInsertedInQueueController:qc];
-        if ([panel respondsToSelector:@selector(numberOfItemsWillChangeInQueueController:)])
-            [p numberOfItemsWillChangeInQueueController:qc];
-        if ([panel respondsToSelector:@selector(queueController:didInsertVideoCount:atIndex:)])
+        // This used to send a four-call "same order YouTube uses" sequence. Three of those four
+        // selectors do not exist anywhere in the binary -- videosWillBeInsertedInQueueController:,
+        // numberOfItemsWillChangeInQueueController: and
+        // queueController:numberOfItemsDidChangeFrom:to:nowPlayingIndexChanged: -- so their
+        // respondsToSelector: guards always returned NO and the sequence never happened. The
+        // guards made dead calls look like careful defensive code, and the comment asserted an
+        // ordering that no run has ever performed.
+        //
+        // The panel's real observer protocol is queueController:did*: (didInsertVideoCount:atIndex:,
+        // didRemoveVideoAtIndexPath:, nowPlayingItemAtIndex:, didReplacePlaylistWithPlaylistPanel:,
+        // ...). Of the original four only didInsertVideoCount:atIndex: was ever real, so that is
+        // all that is left here.
+        if ([panel respondsToSelector:@selector(queueController:didInsertVideoCount:atIndex:)]) {
             [p queueController:qc didInsertVideoCount:count atIndex:insertedAt];
-        if ([panel respondsToSelector:@selector(queueController:numberOfItemsDidChangeFrom:to:nowPlayingIndexChanged:)])
-            [p queueController:qc numberOfItemsDidChangeFrom:before to:after nowPlayingIndexChanged:NO];
+        } else {
+            YTLLogW(YTLCatQueue, @"notify: panel %@ has no queueController:didInsertVideoCount:atIndex: "
+                                 @"-- the observer protocol moved; the panel will not refresh",
+                    NSStringFromClass([panel class]));
+        }
         YTLLogW(YTLCatQueue, @"notify: told the panel %lu item(s) went in at %lu (%lu -> %lu)",
                 (unsigned long)count, (unsigned long)insertedAt,
                 (unsigned long)before, (unsigned long)after);
