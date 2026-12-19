@@ -9,6 +9,18 @@ import re, sys, collections
 
 D = '/Users/mukyoku/.local/share/ytlite-re/'
 
+# Classes that live in ANOTHER IMAGE (UIKit, Foundation, AVFoundation). The maps are built from
+# the YouTube binary, so these are absent from them no matter how healthy the hook is -- the
+# third of section 7's three invisible member kinds. Reporting them as NO-CLASS buried the one
+# line that mattered (ELMController) under sixteen that never did.
+#
+# They are NOT thereby verified: this tool simply cannot see them, and a misspelled selector on
+# NSBundle looks identical to a correct one. The hook-fire census is what settles them.
+SYSTEM_PREFIXES = ('NS', 'UI', '_UI', 'AV', 'CA', 'CG', 'CF', 'PH', 'WK', 'SF')
+
+def in_system_image(cls):
+    return cls.startswith(SYSTEM_PREFIXES)
+
 methods = collections.defaultdict(set)     # class -> {selector}
 for line in open(D + 'methods.tsv', encoding='utf-8'):
     f = line.rstrip('\n').split('\t')
@@ -43,6 +55,13 @@ def selector_of(sig):
     m = re.match(r'\s*([A-Za-z_][A-Za-z0-9_]*)\s*$', sig)
     return m.group(1) if m else None
 
+# A run with no files prints "0 hooked methods checked; 0 cannot bind", which reads exactly like
+# a clean pass. It is not one -- it is the tool reaching nothing, which is the failure mode this
+# repo keeps relearning (see the sweep note in AGENTS.md section 8). Refuse instead.
+if len(sys.argv) < 2:
+    sys.exit(f"usage: {sys.argv[0]} <file.x> [file.x ...]\n"
+             "refusing to run on no files: an empty audit is indistinguishable from a clean one")
+
 rows = []
 for path in sys.argv[1:]:
     cur, is_new = None, False
@@ -67,10 +86,13 @@ for path in sys.argv[1:]:
                 is_new = False
 
 print(f"{'STATUS':<12} {'CLASS':<38} {'SELECTOR':<46} SITE")
-bad = 0
+bad = unver = 0
 for path, ln, cls, sel in rows:
     if cls not in methods and cls not in sup:
-        st, bad = 'NO-CLASS', bad + 1
+        if in_system_image(cls):
+            st, unver = 'sys-image', unver + 1
+        else:
+            st, bad = 'NO-CLASS', bad + 1
     else:
         r = has_sel(cls, sel)
         if r is None:
@@ -84,4 +106,6 @@ for path, ln, cls, sel in rows:
     if st in ('ok',):
         continue
     print(f"{st:<12} {cls:<38} {sel:<46} {path}:{ln}")
-print(f"\n{len(rows)} hooked methods checked; {bad} cannot bind (NO-CLASS / NO-SELECTOR)")
+print(f"\n{len(rows)} hooked methods checked; {bad} cannot bind (NO-CLASS / NO-SELECTOR); "
+      f"{unver} unverifiable (sys-image -- another image, only the hook-fire census settles those)")
+sys.exit(1 if bad else 0)
