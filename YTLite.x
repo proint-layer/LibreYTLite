@@ -1985,6 +1985,11 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 - (void)setPlaylistPanelRenderer:(id)renderer;
 // YTQueueController's OWN insert. It owns the observers, so going through it notifies them.
 - (void)insertQueueItems:(NSArray *)items atIndex:(unsigned long long)index;
+// The panel's REAL data source. -[YTPlaylistPanelController playlistPanelRenderer] ignores its own
+// _playlistPanelRenderer ivar and reads this instead; replacePlaylistFromPlaylistPanel: is the one
+// and only writer of it in the whole binary. See re/QUEUE_PANEL_RE.md.
+- (id)playlistPanel;
+- (void)replacePlaylistFromPlaylistPanel:(id)panel;
 // YTQueueControllerObserver -- the callbacks YouTube itself sends when a queue changes.
 - (void)videosWillBeInsertedInQueueController:(id)qc;
 - (void)queueController:(id)qc didInsertVideoCount:(NSUInteger)count atIndex:(NSUInteger)index;
@@ -2503,11 +2508,63 @@ static void ytlNativeQueueAdopt(id itemsController) {
     // Wait for the owner. ytlNativeQueueControllerReady is where the flush belongs.
 }
 
+// Give the queue controller a playlist panel to hang contents on.
+//
+// This is the whole reason the native panel never appeared, and it is one nil pointer. The panel's
+// renderer does NOT come from the watch-next response and does NOT come from the panel controller's
+// own _playlistPanelRenderer ivar (that one is a decoy -- the getter ignores it). It comes from
+// YTQueueController's _playlistPanel, and -[YTPlaylistPanelController fullPlaylistPanelRenderer]
+// then fills its contentsArray from [queueController playbackQueueItems] using YouTube's own
+// playlistPanelContentsArrayFromQueueItems:. So YouTube will happily render OUR queue -- it just
+// needs an object to render it into, and for a singleton watch the server never sends one.
+//
+// The renderer we seed is deliberately EMPTY. It does not need our videos in it: contentsArray is
+// overwritten from the live queue items on every call, so a bare shell is sufficient and stays
+// correct as the queue changes. Building a populated panel would be strictly more code and more
+// drift surface for no gain.
+//
+// Two traps, both load-bearing:
+//   1. replacePlaylistFromPlaylistPanel: REPLACES the queue. Seed only while it is still empty --
+//      i.e. at controller-ready, before the flush -- never after inserting, which would wipe the
+//      items we just added.
+//   2. Only seed when the panel is genuinely nil. A real playlist, mix or radio DOES get a panel
+//      from the server, and overwriting that would replace the user's actual playlist with nothing.
+static void ytlNativeQueueSeedPanel(id controller) {
+    if (!ytlBool(@"nativeQueue")) return;
+    id<YTLNativeQueueChain> qc = (id<YTLNativeQueueChain>)controller;
+    if (![qc respondsToSelector:@selector(playlistPanel)] ||
+        ![qc respondsToSelector:@selector(replacePlaylistFromPlaylistPanel:)]) {
+        YTLLogW(YTLCatQueue, @"native-queue: no playlistPanel/replacePlaylistFromPlaylistPanel: on %@ "
+                             @"-- YouTube moved the panel's data source; re-run the RE in re/QUEUE_PANEL_RE.md",
+                NSStringFromClass([controller class]));
+        return;
+    }
+    @try {
+        if ([qc playlistPanel]) {               // a real playlist/mix/radio owns this; leave it alone
+            YTLLogD(YTLCatQueue, @"native-queue: panel already present, not seeding");
+            return;
+        }
+        Class cls = NSClassFromString(@"YTIPlaylistPanelRenderer");
+        if (!cls) {
+            YTLLogE(YTLCatQueue, @"native-queue: YTIPlaylistPanelRenderer class is gone");
+            return;
+        }
+        id shell = [[cls alloc] init];
+        [qc replacePlaylistFromPlaylistPanel:shell];
+        YTLLogI(YTLCatQueue, @"native-queue: seeded empty playlist panel (was nil) -- panel can now render");
+    } @catch (NSException *e) {
+        YTLLogE(YTLCatQueue, @"native-queue: seeding the playlist panel threw %@ -- %@", e.name, e.reason);
+    }
+}
+
 // The queue controller is constructed LAST of the pair, so this is the first moment the public
 // insert API exists. Flush held videos here, not when the storage appeared.
 static void ytlNativeQueueControllerReady(id controller, NSString *why) {
     gYTLQueueController = controller;
     YTLLogD(YTLCatQueue, @"native-queue: %@", why);
+    // Order is not negotiable: seeding replaces the queue, so it has to happen while the queue is
+    // still empty -- i.e. before the flush puts anything in it.
+    ytlNativeQueueSeedPanel(controller);
     ytlNativeQueueFlush(@"queue-controller ready");
 }
 
