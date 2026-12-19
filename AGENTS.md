@@ -140,6 +140,23 @@ Identifiers change across YouTube releases, so re-derive them from the actual bi
   thing and are what `re/*.md` is for — a wholesale dump is not. The useful durable artifact is the
   *finding*, written down; the decompilation is working material that regenerates on demand and is
   invalidated by the next YouTube release anyway.
+- **Static absence is NOT evidence of deadness — three kinds of member are invisible to a dump.**
+  Burned three times in one night, each time while "proving" a working feature was broken:
+  1. **Protobuf (`GPBMessage`) accessors** are `@dynamic`, resolved from the descriptor at
+     runtime. `YTIPlaylistPanelRenderer_PlaylistPanelVideoSupportedRenderers` has one method
+     (`+descriptor`) and zero ivars, yet `setValue:forKey:@"playlistPanelVideoRenderer"` is
+     correct — the field name is in the binary as a descriptor string, not as a selector.
+  2. **Server-delivered EML identifiers** (`id.ui.backstage.post`, …) arrive in the response
+     payload and are assembled into node descriptions at runtime. *All four* fragments of
+     `ytlDescIsPost` are absent from the 21.36.6 binary while the matcher works on device.
+  3. **System-framework members** (`UIImageView`, `_UIConcretePasteboard`,
+     `AVSampleBufferDisplayLayer.requiresFlushToResumeDecoding`) live in other images.
+  The maps in `~/.local/share/ytlite-re/` and `tools/{hookaudit,kvcaudit,idlint}.py` are
+  excellent at the converse — a class or selector that *is* present is really there, and a
+  renamed one is really renamed (that is how `ELMController` was caught). Use them to find
+  candidates, never to pronounce something dead. **Only a runtime log settles deadness** (§8),
+  which is what the hook-fire census exists for.
+
 - Do **not** try to lift identifiers from the closed YTLite 5.x binary: it XOR-obfuscates its strings, so they won't appear in a plain dump. Rebuild them from the clean, live YouTube binary instead — consistent with this fork's from-source, no-obfuscation stance.
 
 ## 8. Instrument-and-verify — the pipeline for any hook or feature
