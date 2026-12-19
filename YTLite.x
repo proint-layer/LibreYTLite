@@ -243,6 +243,11 @@ static void ytlDumpRawImageURLs(NSString *s) {
 static BOOL ytlDescIsPost(NSString *desc);
 static BOOL ytlDescIsComment(NSString *desc);
 static BOOL ytlIsCommentLabelIdentifier(NSString *ident);
+static BOOL ytlIsStatementBanner(NSString *ident);
+static BOOL ytlIsPaidContentOverlay(NSString *ident);
+static BOOL ytlIsPlayAllButton(NSString *ident);
+static BOOL ytlIsScrollableActionBar(NSString *ident);
+static BOOL ytlIsHorizontalCardList(NSString *desc);
 
 static void ytlScanAndCacheImages(NSData *data) {
     if (data.length == 0 || data.length > 600000) return;
@@ -999,7 +1004,7 @@ static NSMutableArray *ytlFilteredSections(NSArray *array) {
         // Horizontal card list shelf (Continue Watching, Explore different subjects, etc.)
         if (filterContinueWatching) {
             NSString *desc = [elementRenderer description];
-            if ([desc containsString:@"horizontal_card_list"])
+            if (ytlIsHorizontalCardList(desc))
                 return YES;
         }
 
@@ -1030,7 +1035,7 @@ static NSMutableArray *ytlFilteredSections(NSArray *array) {
     %orig;
     if (!ytlBool(@"noAds")) return;
     NSString *identifier = self.accessibilityIdentifier;
-    if ([identifier isEqualToString:@"statement_banner.view"])
+    if (ytlIsStatementBanner(identifier))
         [self removeFromSuperview];
 }
 %end
@@ -2869,7 +2874,7 @@ static void ytlLatchPanel(id panel) {
 // class in 21.x; noPromotionCards is handled by the didInsertPlayerOverlay: identity check below.)
 - (void)playerOverlayProvider:(YTPlayerOverlayProvider *)provider didInsertPlayerOverlay:(YTPlayerOverlay *)overlay { YTLFIRE("YTMainAppVideoPlayerOverlayViewController", "playerOverlayProvider:didInsertPlayerOverlay:");
     YTLLogT(YTLCatPlayer, @"TRACE overlay.insert  %@", [overlay overlayIdentifier]);
-    if ([[overlay overlayIdentifier] isEqualToString:@"player_overlay_paid_content"] && ytlBool(@"noPromotionCards")) return;
+    if (ytlIsPaidContentOverlay([overlay overlayIdentifier]) && ytlBool(@"noPromotionCards")) return;
     %orig;
 }
 %end
@@ -3263,7 +3268,7 @@ void autoSkipShorts(YTPlayerViewController *self, YTSingleVideoController *video
 - (UILabel *)titleLabel { YTLFIRE("YTQTMButton", "titleLabel");
     UILabel *label = %orig;
 
-    if ([self.accessibilityIdentifier isEqualToString:@"id.playlist.playall.button"]) {
+    if (ytlIsPlayAllButton(self.accessibilityIdentifier)) {
         label.adjustsFontSizeToFitWidth = YES;
     }
 
@@ -3571,7 +3576,7 @@ static BOOL findCell(ASNodeController *nodeController, NSArray <NSString *> *ide
 
 %hook ASCollectionView
 - (CGSize)sizeForElement:(ASCollectionElement *)element { YTLFIRE("ASCollectionView", "sizeForElement:");
-    if ([self.accessibilityIdentifier isEqualToString:@"id.video.scrollable_action_bar"]) {
+    if (ytlIsScrollableActionBar(self.accessibilityIdentifier)) {
         ASCellNode *node = [element node];
         ASNodeController *nodeController = [node controller];
 
@@ -5015,8 +5020,8 @@ static void ytlPresentGallery(NSURL *tapped, UIViewController *host) {
 // Deduped per distinct identifier, because this sits on a feed path that runs per cell per
 // scroll. Gated on the runtime log level and NOT on a compile flag, so a shipped build can be
 // swept by raising logLevel (section 9: the PiP freeze was only ever caught that way).
-static void ytlDriftWarn(NSString *family, NSString *desc, NSString *where) {
-    if (!ytlLogEnabled(YTLLogLevelWarn, YTLCatPost)) return;
+static void ytlDriftWarn(YTLLogCat cat, NSString *family, NSString *desc, NSString *where) {
+    if (!ytlLogEnabled(YTLLogLevelWarn, cat)) return;
     static NSMutableSet<NSString *> *seen;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ seen = [NSMutableSet set]; });
@@ -5028,8 +5033,44 @@ static void ytlDriftWarn(NSString *family, NSString *desc, NSString *where) {
         if ([seen containsObject:key]) return;
         [seen addObject:key];
     }
-    YTLLogW(YTLCatPost, @"DRIFT %@: '%@' looks like %@ but no fragment matched -- identifier is now "
-                        @"'%@'; add it to the matcher", where, key, family, key);
+    YTLLogW(cat, @"DRIFT %@: '%@' looks like %@ but no fragment matched -- identifier is now "
+                 @"'%@'; add it to the matcher", where, key, family, key);
+}
+
+// The last four inline exact-match identifiers, converted.
+//
+// The robustness win here is substring-on-the-distinctive-token instead of equality on a full
+// identifier: a prefix or suffix change (id.ui.* wrappers, .view -> .container) then survives.
+// A drift alarm is added ONLY where a weaker family signal is specific enough to mean something.
+// For playall / action_bar / card_list there is no residual family once the broad match is in
+// place -- any "family" test loose enough to fire would fire on dozens of unrelated buttons, and
+// an alarm that cries wolf gets ignored, which is worse than no alarm.
+static BOOL ytlIsStatementBanner(NSString *ident) {
+    if (!ident) return NO;
+    BOOL hit = [ident containsString:@"statement_banner"];
+    if (!hit && [ident containsString:@"statement"] && [ident containsString:@"banner"])
+        ytlDriftWarn(YTLCatAds, @"the statement banner", ident, @"ytlIsStatementBanner");
+    return hit;
+}
+
+static BOOL ytlIsPaidContentOverlay(NSString *ident) {
+    if (!ident) return NO;
+    BOOL hit = [ident containsString:@"paid_content"] || [ident containsString:@"paid_product"];
+    if (!hit && [ident containsString:@"paid"])
+        ytlDriftWarn(YTLCatPlayer, @"the paid-content overlay", ident, @"ytlIsPaidContentOverlay");
+    return hit;
+}
+
+static BOOL ytlIsPlayAllButton(NSString *ident) {
+    return ident && [ident containsString:@"playall"];
+}
+
+static BOOL ytlIsScrollableActionBar(NSString *ident) {
+    return ident && [ident containsString:@"scrollable_action_bar"];
+}
+
+static BOOL ytlIsHorizontalCardList(NSString *desc) {
+    return desc && ([desc containsString:@"horizontal_card_list"] || [desc containsString:@"card_list_shelf"]);
 }
 
 // Comment-side equivalents of ytlDescIsPost. Same reasoning, same alarm: these identifiers are
@@ -5040,7 +5081,7 @@ static BOOL ytlDescIsComment(NSString *desc) {
                [desc containsString:@"comment_thread"] ||
                [desc containsString:@"id.ui.comment."];
     if (!hit && [desc containsString:@"comment"] && ![desc containsString:@"comment_button"])
-        ytlDriftWarn(@"a comment cell", desc, @"ytlDescIsComment");
+        ytlDriftWarn(YTLCatPost, @"a comment cell", desc, @"ytlDescIsComment");
     return hit;
 }
 
@@ -5051,7 +5092,7 @@ static BOOL ytlIsCommentLabelIdentifier(NSString *ident) {
                [ident hasPrefix:@"id.comment.content"] ||
                [ident hasPrefix:@"id.ui.comment.content"];
     if (!hit && [ident containsString:@"comment"] && [ident containsString:@"label"])
-        ytlDriftWarn(@"the comment text label", ident, @"ytlIsCommentLabelIdentifier");
+        ytlDriftWarn(YTLCatPost, @"the comment text label", ident, @"ytlIsCommentLabelIdentifier");
     return hit;
 }
 
@@ -5065,7 +5106,7 @@ static BOOL ytlDescIsPost(NSString *desc) {
     // then failed to recognise is the exact event worth hearing about. The "post_" guard keeps
     // the action buttons (post_menu_button, ...) from crying drift -- they are MEANT not to match.
     if (!hit && [desc containsString:@"backstage"] && ![desc containsString:@"backstage.post_"])
-        ytlDriftWarn(@"a post container", desc, @"ytlDescIsPost");
+        ytlDriftWarn(YTLCatPost, @"a post container", desc, @"ytlDescIsPost");
     return hit;
 }
 
