@@ -2279,9 +2279,34 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
 static void ytlNotifyQueueObservers(NSUInteger before, NSUInteger after, NSUInteger insertedAt);
 static void ytlNativeQueueEnsurePanelVisible(void);
 
-// How long the queue was before we touched it this session, and whether we have told anyone.
-// Reset when a fresh YTQueueItemsController is built, because each watch session gets a new one.
-static NSUInteger gYTLNativeQueueBaseline;
+// How many items WE put into the queue by the private path and have not yet reported, and
+// whether we have reported them. Reset when a fresh YTQueueItemsController is built.
+//
+// This used to be a BASELINE -- the queue's length before we touched it -- and delivery fired
+// whenever the live count exceeded it. That inference is only sound when we are the sole author
+// of the queue, which is true for exactly one case: a singleton video, where the server sends no
+// playlist and nothing but our appends ever land. It is false for every real playlist. Open
+// Watch Later and the server fills this same queue with a hundred videos; the delta is entirely
+// YouTube's work, and we claimed it, so the observer callback fired on every playlist, mix and
+// radio -- including with nativeQueue switched OFF, because nothing on this path was gated.
+// That is the "playing Watch Later crashes the app" report.
+//
+// WHAT THE CALLBACK ACTUALLY DOES, because I guessed this wrong first and the decompile said
+// otherwise. -[YTPlaylistPanelController queueController:didInsertVideoCount:atIndex:]
+// (0x1016d0b64) DISCARDS both arguments and tail-jumps straight into -updateSelectedVideoIndex
+// (0x1016d0b7c), which is a whole-panel refresh: re-read fullPlaylistPanelRenderer, push
+// totalVideos into the shared counter, -updateSelectedIndex:, -updateLocalPlaybackSequence,
+// -updatePlaylistPanelContents:. It is NOT an incremental row insert, so this was never a
+// collection-view count mismatch and passing honest numbers would NOT have fixed it. The damage
+// is the refresh itself: we drive it from inside -[YTPlaylistPanelController
+// initWithAccountID:parentResponder:] (ytlLatchPanel runs on the return of %orig) and again at
+// watch-setup, i.e. against a panel whose index ivars YouTube has not finished setting. The cure
+// is to not make the call, not to make it more accurate.
+//
+// So: count what we actually inserted instead of inferring it from a length that someone else is
+// also allowed to change. Nobody else increments this, so "the server filled the queue" now
+// reads as zero and we stay quiet, which is the correct thing to say.
+static NSUInteger gYTLNativeQueueInserted;
 static BOOL gYTLNativeQueueNotified;
 
 // Deliver the observer callbacks, from the one place that has a recipient.
@@ -2296,15 +2321,26 @@ static BOOL gYTLNativeQueueNotified;
 // the count before OUR first insertion -- including the seed -- so the panel is told about the
 // whole change, not just the part after the seed.
 static void ytlNativeQueueDeliverNotification(NSString *trigger) {
+    // GATE 0, and it is not a formality. Every other entry point in this subsystem checks the
+    // flag; this one never did, so a user who had never enabled the spike still got the observer
+    // callback -- and the crash that came with it. An unfinished feature must be inert when it is
+    // off, or "off" means nothing.
+    if (!ytlBool(@"nativeQueue")) return;
     id panel = gYTLPanelController;
     id<YTLNativeQueueChain> items = gYTLQueueItemsController;
     if (!panel || !items || gYTLNativeQueueNotified) return;
+    if (gYTLNativeQueueInserted == 0) return;      // the server filled it, not us -- say nothing
     if (![items respondsToSelector:@selector(count)]) return;
     NSUInteger after = [items count];
-    if (after <= gYTLNativeQueueBaseline) return;
+    // Clamp to the live length. Our tally can only outrun the queue if something removed items
+    // behind us, and reporting more insertions than the queue can hold is the exact assertion
+    // this whole change exists to stop firing.
+    NSUInteger ours = MIN(gYTLNativeQueueInserted, after);
+    if (ours == 0) return;
     gYTLNativeQueueNotified = YES;
-    ytlNotifyQueueObservers(gYTLNativeQueueBaseline, after, gYTLNativeQueueBaseline);
-    YTLLogD(YTLCatQueue, @"native-queue: delivered on %@", trigger);
+    ytlNotifyQueueObservers(after - ours, after, after - ours);
+    YTLLogD(YTLCatQueue, @"native-queue: delivered %lu of our own insertion(s) on %@",
+            (unsigned long)ours, trigger);
     ytlNativeQueueEnsurePanelVisible();
 }
 
@@ -2442,7 +2478,11 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
         // YouTube has already told its observers -- doing it again would report the same insert
         // twice.
         if (viaController) {
-            gYTLNativeQueueNotified = YES;    // YouTube did it; don't double-report
+            // Deliberately NOT setting gYTLNativeQueueNotified here any more. It used to be set
+            // to mean "don't double-report", but it is a whole-session latch: one insert through
+            // the public API silenced every later insert that had to fall back to the private
+            // path. Not incrementing the tally already says "we owe nobody a notification for
+            // this one", which is the narrower and truer statement.
             // GATE 2. The count is the claim: "inserted" without it is an assertion, with it is
             // evidence. A reader who sees this line and then an empty panel knows the break is
             // downstream of the queue array, which is the whole point of numbering these.
@@ -2450,6 +2490,9 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
                                  @" -- observers notified by YouTube",
                     (unsigned long)before, (unsigned long)after);
         } else {
+            // The measured delta, not 1: appendQueueItem: is free to coalesce or expand, and the
+            // count is the only honest proof of what landed (same rule as the refusal check above).
+            gYTLNativeQueueInserted += (after - before);
             ytlNativeQueueDeliverNotification(@"append");   // no-ops until the panel is up
         }
         // "not asked" is not "said no". The first version printed shouldShowPlaylist=0 while the
@@ -2543,16 +2586,16 @@ static BOOL ytlQueuePaddlesActive(void) {
 static void ytlNativeQueueFlush(NSString *trigger);
 static void ytlNativeQueueControllerReady(id controller, NSString *why);
 
-// A new items controller means a new watch session and a queue that starts over, so the
-// baseline and the told-them-yet flag reset with it. Getting this wrong means either telling the
-// panel about a change that already happened or never telling it at all.
+// A new items controller means a new watch session and a queue that starts over, so our tally
+// and the told-them-yet flag reset with it. Getting this wrong means either telling the panel
+// about a change that already happened or never telling it at all.
 static void ytlNativeQueueAdopt(id itemsController) {
     gYTLQueueItemsController = itemsController;
-    gYTLNativeQueueBaseline = [itemsController respondsToSelector:@selector(count)]
-                            ? [(id<YTLNativeQueueChain>)itemsController count] : 0;
+    gYTLNativeQueueInserted = 0;
     gYTLNativeQueueNotified = NO;
-    YTLLogD(YTLCatQueue, @"native-queue: items controller adopted (baseline=%lu)",
-            (unsigned long)gYTLNativeQueueBaseline);
+    YTLLogD(YTLCatQueue, @"native-queue: items controller adopted (count=%lu)",
+            (unsigned long)([itemsController respondsToSelector:@selector(count)]
+                            ? [(id<YTLNativeQueueChain>)itemsController count] : 0));
     // Deliberately NOT flushing here. YTQueueItemsController is constructed INSIDE
     // YTQueueController's init, so at this moment gYTLQueueController is still nil -- and
     // flushing now means every insert takes the private items-controller path and skips the
