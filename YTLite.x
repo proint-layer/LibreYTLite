@@ -2042,6 +2042,12 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 - (NSUInteger)nowPlayingIndex;
 - (void)setNowPlayingIndex:(NSUInteger)index;
 - (NSUInteger)offsetForHeaderItem;
+// YTWatchViewController's own "reveal the Up-next bar" call. Its whole body is
+//   if (![_playlistPanelController shouldShowPlaylist]) return; [self showPlaylistMiniBar];
+// (0x10150f664), and updateWithWatchNextResponse: reveals the bar with exactly that pair after
+// refreshing the panel -- so calling it after an insert is YouTube's own idiom, not a poke.
+- (void)showPlaylistMiniBarIfNeeded;
+- (void)updateWithWatchNextResponse:(id)response;
 - (id)queueItemsController;
 // YTQueueControllerObserver -- the callbacks YouTube itself sends when a queue changes.
 - (void)queueController:(id)qc didInsertVideoCount:(NSUInteger)count atIndex:(NSUInteger)index;
@@ -2096,7 +2102,18 @@ static __weak id gYTLPanelController;
 // Videos queued while no panel existed. Flushed when one appears -- queuing from the feed with
 // nothing playing is the NORMAL case, not an error, and dropping those would make the whole
 // experiment look broken for the most common path.
-static NSMutableArray<NSString *> *gYTLNativeQueuePending;
+// Held videos, each WITH the verb the user picked. It used to be a bare array of ids and the
+// flush passed NO for all of them, so queueing from the feed with nothing playing silently
+// turned "Play next in queue" into "Play last in queue" -- the user's choice was taken, then
+// thrown away a few seconds later with no line saying so. Caught by the WDA sweep: the journey
+// tapped "Play next" and the ACCEPTED line read `append`.
+// Entries are @{ @"id": NSString, @"next": NSNumber(BOOL) }, order-preserving.
+static NSMutableArray<NSDictionary<NSString *, id> *> *gYTLNativeQueuePending;
+static BOOL ytlPendingContains(NSString *videoID) {
+    for (NSDictionary *e in gYTLNativeQueuePending)
+        if ([e[@"id"] isEqualToString:videoID]) return YES;
+    return NO;
+}
 
 // The items controller itself, latched at its own construction.
 //
@@ -2107,6 +2124,7 @@ static NSMutableArray<NSString *> *gYTLNativeQueuePending;
 static __weak id gYTLQueueItemsController;
 static __weak id gYTLQueueController;   // owns the observer list and the public insert
 static __weak id gYTLWatchNextVC;   // the presenter (YTWatchNextResponseViewController)
+static __weak id gYTLWatchVC;       // YTWatchViewController -- owns the playlist mini bar
 
 // Walk to the live YTQueueItemsController, naming the first link that breaks. Typed through a
 // protocol rather than -performSelector: so ARC does not warn about unknown return ownership.
@@ -2408,6 +2426,36 @@ static void ytlNotifyQueueObservers(NSUInteger before, NSUInteger after, NSUInte
     }
 }
 
+// REVEAL THE NATIVE LIST ON THE FIRST ADD.
+//
+// Queueing something used to change nothing you could see: the item went in, the panel stayed
+// collapsed, and the only feedback was our toast. YouTube's own reveal is a two-liner it runs
+// itself at the end of -[YTWatchViewController updateWithWatchNextResponse:] --
+//   if ([_playlistPanelController shouldShowPlaylist]) [self showPlaylistMiniBar];
+// -- and -showPlaylistMiniBarIfNeeded (0x10150f664) is precisely that pair behind one selector.
+// shouldShowPlaylist (0x1016cebdc) already returns YES whenever the panel exists and we are not
+// casting, which the device log confirms, so the gate is not the thing standing in our way: the
+// call simply was never made outside a watch-next response.
+//
+// Cheap and idempotent -- "IfNeeded" is YouTube's own word, and the bar being up already is the
+// no-op case. Main thread only, which every caller here is (menu handlers and the pending flush).
+static void ytlNativeQueueRevealMiniBar(void) {
+    id wvc = gYTLWatchVC;
+    if (!wvc) { YTLLogD(YTLCatQueue, @"minibar: no watch controller latched yet"); return; }
+    if (![wvc respondsToSelector:@selector(showPlaylistMiniBarIfNeeded)]) {
+        YTLLogW(YTLCatQueue, @"minibar: %@ has no showPlaylistMiniBarIfNeeded -- the reveal "
+                             @"selector moved; the queue will fill but stay hidden",
+                NSStringFromClass([wvc class]));
+        return;
+    }
+    @try {
+        [(id<YTLNativeQueueChain>)wvc showPlaylistMiniBarIfNeeded];
+        YTLLogD(YTLCatQueue, @"minibar: asked %@ to reveal", NSStringFromClass([wvc class]));
+    } @catch (NSException *e) {
+        YTLLogE(YTLCatQueue, @"minibar: reveal threw %@ -- %@", e.name, e.reason);
+    }
+}
+
 // Returns YES if the item reached the native queue. Never throws: every step is guarded, because
 // a spike that can crash the app is a spike nobody will leave switched on.
 static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
@@ -2420,8 +2468,8 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
             // is Debug and the id is held for the flush. Any OTHER break is a real failure.
             if (!gYTLPanelController && [why hasPrefix:@"no playlist panel"]) {
                 if (!gYTLNativeQueuePending) gYTLNativeQueuePending = [NSMutableArray array];
-                if (![gYTLNativeQueuePending containsObject:videoID])
-                    [gYTLNativeQueuePending addObject:videoID];
+                if (!ytlPendingContains(videoID))
+                    [gYTLNativeQueuePending addObject:@{@"id": videoID, @"next": @(playNext)}];
                 YTLLogD(YTLCatQueue, @"native-queue: holding %@ until a panel exists (%lu pending)",
                         videoID, (unsigned long)gYTLNativeQueuePending.count);
             } else {
@@ -2505,10 +2553,15 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
         // header/message renderer rather than a video; ours are videos, so it is normally 0 --
         // but ask rather than assume, it costs one message send on a user action.
         NSUInteger insertAt = before;                 // "add to queue" = the end. Unchanged.
-        NSUInteger np = NSUIntegerMax, hdr = 0;
+        // Read these ALWAYS, not just on the play-next branch. The first version left np at its
+        // NSUIntegerMax placeholder on the append path and then printed it, so the log read
+        // `nowPlaying=18446744073709551615` for a case where we had never asked the device --
+        // a placeholder dressed up as a measurement, and indistinguishable from the real
+        // sentinel. Two message sends on a user action is not a cost worth lying for.
+        BOOL haveNP = qc && [qc respondsToSelector:@selector(nowPlayingIndex)];
+        NSUInteger np = haveNP ? [qc nowPlayingIndex] : NSUIntegerMax, hdr = 0;
+        if (qc && [qc respondsToSelector:@selector(offsetForHeaderItem)]) hdr = [qc offsetForHeaderItem];
         if (playNext) {
-            if (qc && [qc respondsToSelector:@selector(nowPlayingIndex)]) np = [qc nowPlayingIndex];
-            if (qc && [qc respondsToSelector:@selector(offsetForHeaderItem)]) hdr = [qc offsetForHeaderItem];
             if (np < before) {
                 insertAt = MIN(np + hdr + 1, before);
             } else {
@@ -2576,10 +2629,19 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
 
         if ([panel respondsToSelector:@selector(refreshPlaylistCollectionViewController)])
             [(id<YTLNativeQueueChain>)panel refreshPlaylistCollectionViewController];
-        YTLLogW(YTLCatQueue, @"native-queue: ACCEPTED %@ (%@ at %lu, nowPlaying=%lu hdr=%lu,"
+        ytlNativeQueueRevealMiniBar();      // the queue is non-empty now: let it be seen
+        // Say which of the three things nowPlayingIndex is: a usable index, YouTube's sentinel
+        // (or otherwise past the end), or a question we could not ask. Printing a bare number
+        // for all three is what made the last capture ambiguous.
+        NSString *npState = !qc     ? @"no-queue-controller"
+                          : !haveNP ? @"no-nowPlayingIndex-selector"
+                          : np >= before ? [NSString stringWithFormat:@"%lu(past-end-of-%lu)",
+                                            (unsigned long)np, (unsigned long)before]
+                          : [NSString stringWithFormat:@"%lu", (unsigned long)np];
+        YTLLogW(YTLCatQueue, @"native-queue: ACCEPTED %@ (%@ at %lu, nowPlaying=%@ hdr=%lu,"
                              @" count %lu -> %lu, shouldShowPlaylist=%@)",
                 videoID, playNext ? @"play-next" : @"append", (unsigned long)insertAt,
-                (unsigned long)np, (unsigned long)hdr,
+                npState, (unsigned long)hdr,
                 (unsigned long)before, (unsigned long)after, showState);
         return YES;
     } @catch (NSException *e) {
@@ -2772,11 +2834,13 @@ static void ytlNativeQueueFlush(NSString *trigger) {
     if (gYTLNativeQueuePending.count == 0) return;
     // Copy and clear FIRST: ytlNativeQueueAppend puts failures back on this list, and mutating an
     // array while iterating it is the kind of bug that only shows up on a real device.
-    NSArray<NSString *> *pending = [gYTLNativeQueuePending copy];
+    NSArray<NSDictionary<NSString *, id> *> *pending = [gYTLNativeQueuePending copy];
     [gYTLNativeQueuePending removeAllObjects];
     YTLLogD(YTLCatQueue, @"native-queue: flushing %lu held video(s) (%@)",
             (unsigned long)pending.count, trigger);
-    for (NSString *vid in pending) ytlNativeQueueAppend(vid, NO);
+    // Replay each one with the verb it was queued with, not a blanket append.
+    for (NSDictionary *e in pending)
+        ytlNativeQueueAppend(e[@"id"], [e[@"next"] boolValue]);
 }
 
 static void ytlLatchPanel(id panel) {
@@ -3098,6 +3162,15 @@ static void ytlLatchPanel(id panel) {
 
 // Portrait Fullscreen
 %hook YTWatchViewController
+// Latch point for the mini-bar reveal. This is the right hook rather than a lifecycle one
+// because YouTube only calls -showPlaylistMiniBar from inside this method: being here at all
+// means _playlistPanelController is populated and shouldShowPlaylist is answerable. A viewDidLoad
+// latch would hand us a controller whose panel is still nil.
+- (void)updateWithWatchNextResponse:(id)response { YTLFIRE("YTWatchViewController", "updateWithWatchNextResponse:");
+    %orig;
+    gYTLWatchVC = self;
+    YTLLogD(YTLCatQueue, @"minibar: watch controller latched (%@)", NSStringFromClass([self class]));
+}
 - (unsigned long long)allowedFullScreenOrientations { YTLFIRE("YTWatchViewController", "allowedFullScreenOrientations"); return ytlBool(@"portraitFullscreen") ? UIInterfaceOrientationMaskAllButUpsideDown : %orig; }
 %end
 
@@ -3644,8 +3717,21 @@ static BOOL ytlIsNativeQueueRow(id renderer) {
 // and we inject AFTER %orig returns -- so the cache is warm for the very menu being built. Worst
 // case (an icon we never saw suppressed) falls back to the old name/SF path.
 static NSMutableDictionary<NSNumber *, UIImage *> *gYTLNativeQueueIcons;
+static BOOL ytlIsNativeQueueRow(id renderer);
 
+// Call this for EVERY native queue row we are shown, whichever way the row is then handled.
+//
+// It used to be called from inside ytlSuppressNativeQueueRow -- after that function's early
+// return for adoptNativeQueueRows. So with adoption on (the default path) the cache stayed empty
+// forever, ytlQueueRowIcon fell through to ytlMenuIcon, every asset-name candidate missed, and
+// our rows drew the SF-symbol fallback. Reported from the device as "some kind of computer"
+// sitting where YouTube's queue glyph should be.
+//
+// The lesson is the one the comment above already argued and the code then undid: the icon is
+// not ours to guess, it is the renderer's to render. Taking it must not be conditional on what
+// we decide about the row, because those are two unrelated questions.
 static void ytlCacheNativeQueueIcon(id renderer) {
+    if (!ytlIsNativeQueueRow(renderer)) return;     // keep it cheap: only the rows we redraw
     int type = ytlMenuIconType(renderer);
     if (type < 0) return;
     if (!gYTLNativeQueueIcons) gYTLNativeQueueIcons = [NSMutableDictionary dictionary];
@@ -3676,7 +3762,6 @@ static BOOL ytlSuppressNativeQueueRow(id renderer) {
     // them, so suppressing would delete the very rows that path adopts.
     if (ytlBool(@"adoptNativeQueueRows")) return NO;
     if (!ytlIsNativeQueueRow(renderer)) return NO;
-    ytlCacheNativeQueueIcon(renderer);   // steal the icon on the way past
     // Log the KILL, not just the candidates. A suppressed row leaves no trace of its own -- the
     // menu-dump prints the renderers going IN, so a successful removal looks identical to a hook
     // that never ran. This line is the difference between "verified" and "assumed".
@@ -3690,6 +3775,7 @@ static BOOL ytlSuppressNativeQueueRow(id renderer) {
 - (BOOL)shouldShowServiceItemRenderer:(YTIMenuConditionalServiceItemRenderer *)renderer { YTLFIRE("YTMenuItemVisibilityHandlerImpl", "shouldShowServiceItemRenderer:");
     YTLLogT(YTLCatMenu, @"menu-item: service    icon=%d text=%@ cls=%@",
            ytlMenuIconType(renderer), ytlMenuItemText(renderer), [renderer class]);
+    ytlCacheNativeQueueIcon(renderer);   // unconditional -- see the note on the function
     BOOL show;
     if (ytlBool(@"removePlayNext") && renderer.icon.iconType == YT_QUEUE_PLAY_NEXT) show = NO;
     else if (ytlSuppressNativeQueueRow(renderer)) show = NO;
@@ -3705,6 +3791,7 @@ static BOOL ytlSuppressNativeQueueRow(id renderer) {
 - (BOOL)shouldShowNavigationItemRenderer:(id)renderer { YTLFIRE("YTMenuItemVisibilityHandlerImpl", "shouldShowNavigationItemRenderer:");
     YTLLogT(YTLCatMenu, @"menu-item: navigation icon=%d text=%@ cls=%@",
            ytlMenuIconType(renderer), ytlMenuItemText(renderer), [renderer class]);
+    ytlCacheNativeQueueIcon(renderer);   // unconditional -- see the note on the function
     BOOL show = ytlSuppressNativeQueueRow(renderer) ? NO : %orig;
     [gYTLMenuVisibility addObject:@(show)];
     return show;
@@ -4157,20 +4244,31 @@ static NSString *ytlVideoIDFromMenuEntry(id entry) {
 // mode is user-visible: if the swap misses, YouTube's upsell rows are simply there. Prove it with
 // the log line below before trusting it; `adoptNativeQueueRows` off keeps the old behaviour
 // exactly.
-static NSArray<NSData *> *ytlNativeQueueTrackingParams(id renderers) {
+// Maps each native queue row's trackingParams to the VERB it performs: @YES for "play next",
+// @NO for "play last". The icon type already distinguishes them (251 vs 63/895, see the map
+// above), and that trace also established no icon number carries two different labels -- so this
+// is a lookup, not a heuristic.
+//
+// The old version returned a bare array of trackingParams and the adopter treated every row as
+// append. That was defensible only while "play next" and "append" both landed in the same place;
+// once play-next got a real destination it meant tapping YouTube's OWN "Play next" row silently
+// did "Add to queue". Caught by the WDA sweep: the journey tapped "Play next" and the log said
+// `append`. Keep the verb attached to the row from here on.
+static NSDictionary<NSData *, NSNumber *> *ytlNativeQueueTrackingParams(id renderers) {
     if (![renderers isKindOfClass:[NSArray class]]) return nil;
-    NSMutableArray<NSData *> *out = [NSMutableArray array];
+    NSMutableDictionary<NSData *, NSNumber *> *out = [NSMutableDictionary dictionary];
     for (id wrapper in renderers) {
         id item = ytlUnwrapMenuItem(wrapper, NULL);
         if (!item || !ytlIsNativeQueueRow(item)) continue;
         id tp = ytlSafeValueForKey(item, @"trackingParams", @"adoptNativeQueueRows", YTL_SITE);
-        if ([tp isKindOfClass:[NSData class]] && [(NSData *)tp length]) [out addObject:tp];
+        if ([tp isKindOfClass:[NSData class]] && [(NSData *)tp length])
+            out[(NSData *)tp] = @(ytlMenuIconType(item) == YT_QUEUE_PLAY_NEXT);
     }
     return out.count ? out : nil;
 }
 
 static id ytlAdoptNativeQueueRows(id actions, id renderers, NSString *videoID, id responder) {
-    NSArray<NSData *> *wanted = ytlNativeQueueTrackingParams(renderers);
+    NSDictionary<NSData *, NSNumber *> *wanted = ytlNativeQueueTrackingParams(renderers);
     if (!wanted || ![actions isKindOfClass:[NSArray class]]) return nil;
 
     YTLQueueManager *q = [YTLQueueManager shared];
@@ -4178,16 +4276,20 @@ static id ytlAdoptNativeQueueRows(id actions, id renderers, NSString *videoID, i
     for (id action in actions) {
         if (![action respondsToSelector:@selector(trackingParams)]) continue;
         id tp = ytlSafeValueForKey(action, @"trackingParams", @"adoptNativeQueueRows", YTL_SITE);
-        if (![tp isKindOfClass:[NSData class]] || ![wanted containsObject:tp]) continue;
+        if (![tp isKindOfClass:[NSData class]]) continue;
+        NSNumber *verb = wanted[(NSData *)tp];
+        if (!verb) continue;
         if (![action respondsToSelector:@selector(setHandler:)]) continue;
-        // Which verb this row is does not need decoding: YouTube's own label already says, and we
-        // are not changing the label. Enqueue-at-end is the safe reading of either, and
-        // -enqueueNext: on an already-queued video promotes rather than duplicating.
+        // Do what the row SAYS. We are not changing the label, so doing the other thing is
+        // simply lying to the user -- and it is invisible, because the toast was hardcoded to
+        // "QueuedPlayNext" regardless, so even the confirmation agreed with the label.
+        BOOL playNext = verb.boolValue;
         [(YTActionSheetAction *)action setHandler:^{
-            [q enqueue:videoID];
-            ytlNativeQueueAppend(videoID, NO);
+            if (playNext) [q enqueueNext:videoID]; else [q enqueue:videoID];
+            ytlNativeQueueAppend(videoID, playNext);
             if (ytlVideoIsActive()) gYTLQueueEngaged = YES;
-            NSString *msg = [NSString stringWithFormat:@"%@ (%lu)", LOC(@"QueuedPlayNext"), (unsigned long)q.count];
+            NSString *msg = [NSString stringWithFormat:@"%@ (%lu)",
+                             LOC(playNext ? @"QueuedPlayNext" : @"AddedToQueue"), (unsigned long)q.count];
             [[%c(YTToastResponderEvent) eventWithMessage:msg infoType:0 duration:0.8
                                           firstResponder:responder ?: [%c(YTUIUtils) topViewControllerForPresenting]] send];
         }];
