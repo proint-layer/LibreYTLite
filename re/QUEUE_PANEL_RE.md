@@ -440,3 +440,81 @@ happily tell you "this is the only writer" and that fact, on its own, is a trap.
 Everything above is read from the binary. Two decompilers agreeing is one independent *reading*,
 not independent *evidence*. The device log is what moves it: look for
 `native-queue: seeded playlist panel (was nil) and notified observers`, then GATE2/4/5.
+
+---
+
+## The paddle's index math, and why "play next" played a recommendation
+
+*Read out of the full 21.36.6 Ghidra decompile, 2026-12-21. Addresses are from that
+image; re-derive them on the next YouTube version rather than trusting them.*
+
+### The arithmetic
+
+```
+YTQueueController::nextNavigableVideoIndexWithAutoplay:   1016e3260
+    base = nowPlayingIndex (ivar 0x118) + offsetForHeaderItem
+    idx  = nextVideoIndexAfterIndex:(base) withAutoplay:
+
+YTQueueController::nextVideoIndexAfterIndex:withAutoplay: 1016e3314
+    loop off -> return param_3 + 1        // unconditionally, no bounds check
+    loop on  -> wraps to 0 past the end
+```
+
+So the next item is **`nowPlayingIndex + offsetForHeaderItem + 1`**, and with loop off
+nothing stops that running past the end of the array. `advanceToNextWithAutoplay:`
+(`1016e0c74`) then takes the autoplay-promotion branch and plays a recommendation —
+which on a phone is indistinguishable from "the queue didn't work".
+
+`offsetForHeaderItem` (`1016e2244`) is 1 only when item 0 is a message/header renderer
+and the Phase4V2 config flag is on; for a queue of plain video renderers it is 0. Ask
+for it anyway — it is one message send on a user action.
+
+### The trap
+
+**`insertQueueItems:atIndex:` (`1016e3a18`) never writes `nowPlayingIndex`.** Its whole
+body is: `videosWillBeInsertedInQueueController:`, `addQueueItems:numItemsToReveal:
+atIndex:ignoreSelectedProperty:`, `queueController:didInsertVideoCount:atIndex:`,
+`updateLockScreenTrackIndexAndCount`, and conditionally `updateMDXPlaybackOrder`.
+
+That is the whole bug. Inserting in front of the playhead does not move the playhead's
+*index*, so the array shifts underneath a stale `nowPlayingIndex`. We seeded the
+now-playing video at index 0 and then inserted "play next" at index 0 as well, giving
+`[new3, new2, new1, now-playing]` — every queued item behind the playhead — and
+`nowPlayingIndex + 1` walked off the end every time.
+
+A fresh watch leaves `nowPlayingIndex` at the `NSIntegerMax` sentinel that
+`clearQueueAndNotifyObservers:` writes (`YTQueueController.m:3478`), so the overrun is
+guaranteed, not occasional.
+
+### The setter is safe
+
+`setNowPlayingIndex:` (`1016e08e8`) is a real public setter and does bookkeeping only:
+
+```c
+if (param_3 < count(_queueItemsController)) {     // bounds-checked; silently no-ops otherwise
+    *(0x118) = param_3;
+    queueController:nowPlayingItemAtIndex:(dispatcher, self, param_3);
+    updateLockScreen; revealMoreItemsIfNeeded; fetchMoreItemsIfNeeded;
+    fetchAutoplaySectionIfNeeded;
+}
+```
+
+No playback call anywhere in it. Calling it to announce the seed is safe — but it must
+come *after* the seed is in the array, or the bounds check swallows it.
+
+### Does a new watch wipe the queue?
+
+Mostly no, and the distinction matters:
+
+```
+YTQueueController::loadPlaylistPanel:  1016dfa4c
+    panel == nil -> triggerPendingAutoplay; updateLockScreenTrackIndexAndCount
+                    // queue LEFT ALONE
+    panel != nil -> replacePlaylistFromPlaylistPanel:   // 1016e3... -> clearQueue...(self, 0)
+                    loadShuffleStateFromPlaylistPanel:
+```
+
+An ordinary single video's watch-next response carries no playlist panel, so our queue
+survives the transition. A real server playlist (Watch Later, a playlist page) carries
+one and legitimately replaces the queue — which is also the path behind the
+`updatePlaylistPanelContents:` crash, see the entry above.
