@@ -2032,6 +2032,16 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 - (id)fullPlaylistPanelRenderer;
 - (id)contentsArray;
 - (NSUInteger)nextNavigableVideoIndexWithAutoplay:(BOOL)autoplay;
+// The paddle's index math, straight out of the decompile (re/QUEUE_PANEL_RE.md):
+//   nextNavigableVideoIndexWithAutoplay: -> nextVideoIndexAfterIndex:(nowPlayingIndex +
+//   offsetForHeaderItem) withAutoplay: -> that + 1 when loop is off.
+// So "play next" has exactly one correct destination and these are how we compute it.
+// setNowPlayingIndex: is bounds-checked inside YouTube (it no-ops when index >= count) and only
+// does bookkeeping -- it notifies observers and updates the lock screen, it does NOT start
+// playback. That is why it is safe to call to tell YouTube where the seed went.
+- (NSUInteger)nowPlayingIndex;
+- (void)setNowPlayingIndex:(NSUInteger)index;
+- (NSUInteger)offsetForHeaderItem;
 - (id)queueItemsController;
 // YTQueueControllerObserver -- the callbacks YouTube itself sends when a queue changes.
 - (void)queueController:(id)qc didInsertVideoCount:(NSUInteger)count atIndex:(NSUInteger)index;
@@ -2445,6 +2455,16 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
             id seed  = seedR ? [qi queueItemWithPlaylistPanelVideoRenderer:seedR] : nil;
             if (seed && [items appendQueueItem:seed]) {
                 before = [items count];
+                // ...and SAY SO. Seeding the array is only half of it: nowPlayingIndex is a
+                // separate ivar that insertQueueItems:atIndex: never touches (confirmed in the
+                // decompile -- it notifies observers and updates the lock screen, and that is
+                // all). Leave it alone and it keeps whatever it held before, which on a fresh
+                // watch is the NSIntegerMax sentinel clearQueueAndNotifyObservers: leaves
+                // behind. Every later "play next" then computes its destination from garbage.
+                // The setter is bounds-checked, so this only takes because the seed is in.
+                id<YTLNativeQueueChain> seedQC = gYTLQueueController;
+                if (seedQC && [seedQC respondsToSelector:@selector(setNowPlayingIndex:)])
+                    [seedQC setNowPlayingIndex:0];
                 YTLLogD(YTLCatQueue, @"native-queue: seeded now-playing %@ at index 0 (count=%lu)",
                         gYTLLastActiveVID, (unsigned long)before);
             } else {
@@ -2467,8 +2487,40 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
         // The items-controller path stays as the fallback: it is what we proved works for
         // insertion, and if the public API is not there on some version we still queue.
         BOOL ok = NO, viaController = NO;
-        NSUInteger insertAt = playNext ? 0 : before;
         id<YTLNativeQueueChain> qc = gYTLQueueController;
+
+        // WHERE "PLAY NEXT" GOES. This used to be index 0, which is the one place it must not be.
+        //
+        // We seed the now-playing video at index 0, so inserting at 0 puts the queued video IN
+        // FRONT of the thing currently playing. Three "play next" taps and the queue reads
+        // [new3, new2, new1, now-playing] -- every queued item BEHIND the playhead, with
+        // nowPlayingIndex pointing at the last slot. The paddle then asks for nowPlayingIndex+1,
+        // runs off the end, and YouTube falls through to its autoplay-promotion branch and plays
+        // a recommendation. That is the whole "I queued it and it played something else" bug: the
+        // insert was never the broken part, the destination was.
+        //
+        // The right destination is not a guess, it is the paddle's own arithmetic read back:
+        //   nextNavigableVideoIndexWithAutoplay: = nowPlayingIndex + offsetForHeaderItem + 1
+        // so we put the item exactly there. offsetForHeaderItem is 1 only when item 0 is a
+        // header/message renderer rather than a video; ours are videos, so it is normally 0 --
+        // but ask rather than assume, it costs one message send on a user action.
+        NSUInteger insertAt = before;                 // "add to queue" = the end. Unchanged.
+        NSUInteger np = NSUIntegerMax, hdr = 0;
+        if (playNext) {
+            if (qc && [qc respondsToSelector:@selector(nowPlayingIndex)]) np = [qc nowPlayingIndex];
+            if (qc && [qc respondsToSelector:@selector(offsetForHeaderItem)]) hdr = [qc offsetForHeaderItem];
+            if (np < before) {
+                insertAt = MIN(np + hdr + 1, before);
+            } else {
+                // Not a real index -- the sentinel, or a queue we never seeded. Appending is the
+                // honest fallback: it still queues, it just cannot promise to be next. Warn,
+                // because silently demoting "play next" to "play last" is exactly the kind of
+                // thing that gets reported as "the queue is broken" with no line to point at.
+                YTLLogW(YTLCatQueue, @"native-queue: nowPlayingIndex=%lu is outside a queue of %lu"
+                                     @" -- cannot place 'play next', appending instead",
+                        (unsigned long)np, (unsigned long)before);
+            }
+        }
         if (qc && [qc respondsToSelector:@selector(insertQueueItems:atIndex:)]) {
             @try {
                 [qc insertQueueItems:@[item] atIndex:insertAt];
@@ -2478,9 +2530,11 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
                                      @"falling back to the items controller", e.name, e.reason);
             }
         }
+        // Same destination on the fallback path. This one hardcoded 0 as well, so a version
+        // without the public insert got the bug back even after the line above was fixed.
         if (!ok)
-            ok = playNext && [items respondsToSelector:@selector(insertQueueItem:atIndex:)]
-               ? [items insertQueueItem:item atIndex:0]
+            ok = (playNext && insertAt < before && [items respondsToSelector:@selector(insertQueueItem:atIndex:)])
+               ? [items insertQueueItem:item atIndex:insertAt]
                : [items appendQueueItem:item];
         NSUInteger after = [items respondsToSelector:@selector(count)] ? [items count] : 0;
 
@@ -2522,8 +2576,10 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
 
         if ([panel respondsToSelector:@selector(refreshPlaylistCollectionViewController)])
             [(id<YTLNativeQueueChain>)panel refreshPlaylistCollectionViewController];
-        YTLLogW(YTLCatQueue, @"native-queue: ACCEPTED %@ (%@, count %lu -> %lu, shouldShowPlaylist=%@)",
-                videoID, playNext ? @"insert@0" : @"append",
+        YTLLogW(YTLCatQueue, @"native-queue: ACCEPTED %@ (%@ at %lu, nowPlaying=%lu hdr=%lu,"
+                             @" count %lu -> %lu, shouldShowPlaylist=%@)",
+                videoID, playNext ? @"play-next" : @"append", (unsigned long)insertAt,
+                (unsigned long)np, (unsigned long)hdr,
                 (unsigned long)before, (unsigned long)after, showState);
         return YES;
     } @catch (NSException *e) {
