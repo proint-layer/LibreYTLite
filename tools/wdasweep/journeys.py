@@ -171,6 +171,53 @@ def j_queue(s):
     step(s, "dwell", sleep_(8))
     step(s, "shot", lambda: (s.shot("queue_after_next_tapped"), True)[1])
 
+    # ---- THIRD PASS: queue while something is ALREADY PLAYING ----------------------------
+    #
+    # The two passes above both queue from a cold Home, and that turns out to test the one case
+    # the feature does not have to get right. With nothing playing there is no now-playing video
+    # to seed, so ytlNativeQueueAppend takes its append fallback and logs
+    # `nowPlayingIndex=0 is outside a queue of 0` -- correct behaviour (there is nothing to be
+    # "next" of) but it means the seed, setNowPlayingIndex: and the
+    # nowPlayingIndex+offsetForHeaderItem+1 destination were never once exercised on device, in a
+    # journey whose entire purpose is to exercise them. A green run proved nothing about them.
+    #
+    # So: start a video and NEVER leave the watch page. Queue from the related list below the
+    # player, which keeps the player up and gYTLLastActiveVID non-empty. Read the ACCEPTED line
+    # after this pass, not the earlier ones -- this is the one that should say
+    # `play-next at 1, nowPlaying=0`.
+    #
+    # An earlier version minimised to the miniplayer and queued from the feed underneath. The
+    # add worked, but "restore the player" tapped at a fixed y=800 and landed on a FEED CELL
+    # instead of the miniplayer -- so it opened the queued video directly and the paddle press
+    # after it measured nothing. The step still reported True, which is the worst kind of green.
+    # Staying on the watch page removes the whole class of problem: there is nothing to restore.
+    step(s, "back Home again", lambda: reset(s))
+    step(s, "open a video to play", lambda: open_video())
+    step(s, "let it start", sleep_(10))
+    step(s, "shot", lambda: (s.shot("queue_playing_before_add"), True)[1])
+    # Scroll the watch page (not the player) down to the related list.
+    step(s, "scroll to related", lambda: s.swipe(200, 700, 200, 380, 0.35) is not None)
+    step(s, "dwell", sleep_(3))
+    step(s, "long-press a related video while playing",
+         lambda: (lambda r: (s.hold(int(r["x"] + r["width"] * 0.5),
+                                    int(r["y"] + r["height"] * 0.35), 1.0), "held")[1]
+                  if r else False)(safe_cell_rect(s)))
+    step(s, "dwell for sheet", sleep_(3))
+    step(s, "shot", lambda: (s.shot("queue_sheet_playing"), True)[1])
+    step(s, "tap Play next (while playing)", lambda: tap_pred(s, "label CONTAINS[c] 'play next'", 6))
+    step(s, "dwell", sleep_(4))
+    step(s, "shot", lambda: (s.shot("queue_after_add_playing"), True)[1])
+    # Back up to the player. A swipe, not a tap at a guessed coordinate.
+    step(s, "scroll back to the player", lambda: s.swipe(200, 380, 200, 760, 0.35) is not None)
+    step(s, "dwell", sleep_(3))
+    step(s, "tap player (reveal paddles)", lambda: s.tap(200, 180) is not None)
+    step(s, "dwell", sleep_(3))
+    step(s, "shot", lambda: (s.shot("queue_paddles_playing"), True)[1])
+    step(s, "press NEXT paddle (should play the queued one)",
+         lambda: tap_pred(s, "label CONTAINS[c] 'next video' OR label CONTAINS[c] 'next item' OR name CONTAINS[c] 'next'", 6))
+    step(s, "dwell", sleep_(8))
+    step(s, "shot", lambda: (s.shot("queue_after_next_playing"), True)[1])
+
 def j_settings(s):
     """SETTINGS UI -- noHints, plus the five Settings.x KVC sites that were unguarded
     (_orderedCategories, _touchFeedbackController, _switch, _settingsViewControllerDelegate).

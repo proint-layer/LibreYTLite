@@ -80,7 +80,7 @@ def first_rect(s, name):
     w(src)
     return found[0] if found else None
 
-def safe_cell_rect(s, timeout=8):
+def safe_cell_rect(s, timeout=8, scroll=3):
     """First feed cell that is comfortably ON SCREEN, not merely present in the tree.
 
     first_rect() returns the first match in tree order, which after a scroll is routinely a cell
@@ -105,6 +105,15 @@ def safe_cell_rect(s, timeout=8):
         w(src)
         if found: return found[0]
         time.sleep(0.6)
+    # Present in the tree but never inside the band is the common case on a tall screen, not an
+    # error: on the 18 Pro a fresh Home has its first cell at y=754, below the window. Failing
+    # here reads as a tweak bug ("long-press cell 1  False") when the truth is the harness never
+    # had anything to press. Nudge the feed and look again before giving up.
+    for _ in range(scroll):
+        s.swipe(200, 620, 200, 360, 0.35)
+        time.sleep(1.5)
+        r = safe_cell_rect(s, timeout=3, scroll=0)
+        if r: return r
     return None
 
 def tap_kebab(s, timeout=10):
