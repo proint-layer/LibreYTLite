@@ -208,10 +208,18 @@ NS_ASSUME_NONNULL_END
 //         -> -[NSBundle infoDictionary]  -- our hook again
 //           -> YTLFIRE, SAME static predicate -> trap
 //
-// Found on the census build: it died at launch having logged exactly two lines, both NSBundle
-// hooks, with no crash report. Only bites hooks the logger itself calls, which is why 194 of the
-// 196 sites were fine and these two were fatal. atomic_flag has no such rule: a re-entrant call
-// simply sees the flag set and skips, which is exactly the wanted behaviour for "log once".
+// atomic_flag has no such rule: a re-entrant call simply sees the flag set and skips, which is
+// exactly the wanted behaviour for "log once".
+//
+// HONESTY NOTE, because the first version of this comment asserted more than was true. The
+// recursion above is real and was found by reading the code. It is NOT confirmed to be the cause
+// of anything observed. It was written while chasing a census build that died at launch on
+// x86sim having logged exactly two lines, both NSBundle hooks, with no crash report and
+// "last exit: SIGILL" -- and switching to atomic_flag DID NOT FIX THAT. The launch crash remains
+// unexplained as of 4.9.32. Do not read this comment as "the SIGILL was dispatch_once"; if you
+// are here chasing that crash, it is still open and the next steps were a logCats=1 isolating
+// run and a real backtrace under LLDB. Keep the change anyway: recursive dispatch_once is a
+// genuine trap and this call site can genuinely re-enter.
 #define YTLFIRE(cls, sel) \
     do { static atomic_flag _ytlFireOnce = ATOMIC_FLAG_INIT; \
          if (!atomic_flag_test_and_set(&_ytlFireOnce)) \

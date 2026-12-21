@@ -69,6 +69,10 @@ BOOL ytlLogEnabled(YTLLogLevel level, YTLLogCat cat) {
     //
     // Seed the compile-time default BEFORE reading, so a re-entrant line during the read is
     // judged against the right level instead of the Off that the static initialiser holds.
+    //
+    // This hazard was found by reading, not by observing it fire. See the honesty note on
+    // YTLFIRE in YTLLog.h: the census-build launch crash that prompted the change is NOT fixed
+    // by it and is still open.
     static atomic_flag inited = ATOMIC_FLAG_INIT;
     if (!atomic_flag_test_and_set(&inited)) {
         atomic_store(&gLevel, (uint8_t)YTL_LOG_DEFAULT_LEVEL);
