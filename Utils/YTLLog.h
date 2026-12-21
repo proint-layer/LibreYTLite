@@ -43,6 +43,7 @@
 // as `if (0 && ...)` would leave the literals in the binary at the optimiser's discretion, and
 // "0 diagnostic strings in the shipped dylib" is a rule this project actually checks.
 #import <Foundation/Foundation.h>
+#include <stdatomic.h>   // YTLFIRE's one-shot: see the re-entrancy trap below
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -197,9 +198,24 @@ NS_ASSUME_NONNULL_END
 // the preprocessor cannot see enum values and would silently take every branch (see YTLLog.h's
 // own trap note).
 #if YTL_LOG_FLOOR >= YTL_LVL_DEBUG
+// NOT dispatch_once, and the reason is a crash loop. dispatch_once traps if the same predicate
+// is entered recursively ("BUG IN CLIENT OF LIBDISPATCH"), and this one re-enters itself through
+// a path that is invisible at the call site:
+//
+//   YTLFIRE on -[NSBundle infoDictionary]   (Sideloading.x hooks it)
+//     -> YTLLogD -> ytlLogEnabled -> ytlLogRefreshSettings
+//       -> [[NSUserDefaults alloc] initWithSuiteName:]   consults the main bundle
+//         -> -[NSBundle infoDictionary]  -- our hook again
+//           -> YTLFIRE, SAME static predicate -> trap
+//
+// Found on the census build: it died at launch having logged exactly two lines, both NSBundle
+// hooks, with no crash report. Only bites hooks the logger itself calls, which is why 194 of the
+// 196 sites were fine and these two were fatal. atomic_flag has no such rule: a re-entrant call
+// simply sees the flag set and skips, which is exactly the wanted behaviour for "log once".
 #define YTLFIRE(cls, sel) \
-    do { static dispatch_once_t _ytlFireOnce; \
-         dispatch_once(&_ytlFireOnce, ^{ YTLLogD(YTLCatHooks, @"FIRE %s %s", cls, sel); }); \
+    do { static atomic_flag _ytlFireOnce = ATOMIC_FLAG_INIT; \
+         if (!atomic_flag_test_and_set(&_ytlFireOnce)) \
+             YTLLogD(YTLCatHooks, @"FIRE %s %s", cls, sel); \
     } while (0)
 #else
 #define YTLFIRE(cls, sel) ((void)0)

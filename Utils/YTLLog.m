@@ -59,8 +59,21 @@ void ytlLogRefreshSettings(void) {
 BOOL ytlLogEnabled(YTLLogLevel level, YTLLogCat cat) {
     // One-shot init rather than requiring every entry point to remember to call refresh. %ctor
     // calls it too, but a hook can fire before that in an unlucky load order.
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ ytlLogRefreshSettings(); });
+    //
+    // NOT dispatch_once, and unlike YTLFIRE this one matters in RELEASE too. The refresh below
+    // builds an NSUserDefaults suite, which consults the main bundle -- and Sideloading.x hooks
+    // -[NSBundle bundleIdentifier] / -infoDictionary. If anything on that path logs, we re-enter
+    // ytlLogEnabled with this same predicate still running, and dispatch_once traps on recursion.
+    // The gate is the one function every single log call goes through, so making it unsafe to
+    // re-enter makes the whole logger unsafe to call from any hook the logger itself depends on.
+    //
+    // Seed the compile-time default BEFORE reading, so a re-entrant line during the read is
+    // judged against the right level instead of the Off that the static initialiser holds.
+    static atomic_flag inited = ATOMIC_FLAG_INIT;
+    if (!atomic_flag_test_and_set(&inited)) {
+        atomic_store(&gLevel, (uint8_t)YTL_LOG_DEFAULT_LEVEL);
+        ytlLogRefreshSettings();
+    }
     if (level > atomic_load(&gLevel)) return NO;
     if (cat >= YTLCatCount) return YES;              // unknown category: never silently swallow
     return (atomic_load(&gCatMask) & (1u << cat)) != 0;
