@@ -30,8 +30,15 @@ IN="${1:?usage: [MODE=flag|post|release] tools/flagdbg-ipa.sh <patched.ipa> [out
 MODE="${MODE:-flag}"
 case "$MODE" in
   flag)    BUILD_ARGS=(FLAG_DEBUG=1);                         MARKER=FLAGRISK; WANT=some; SUFFIX=flagdbg ;;
-  post)    BUILD_ARGS=(ADDITIONAL_CFLAGS=-DYTL_POST_DEBUG);   MARKER=YTLITE;   WANT=some; SUFFIX=postdbg ;;
-  release) BUILD_ARGS=();                                     MARKER=YTLITE;   WANT=none; SUFFIX=release ;;
+  # MARKER must be a string that exists IFF Debug-level logging compiled in. It used to be
+  # YTLITE, the prefix of the old YTLDBG macro -- but the logger migration (Utils/YTLLog) retired
+  # YTLDBG, so YTLITE stopped appearing in ANY build. That made the post check fail on a perfectly
+  # good build and, far worse, made the release check pass vacuously: "0 YTLITE markers" was true
+  # of a build with every Debug line compiled in. A safety net that cannot fail is not one.
+  # "FIRE %s %s" is the hook-fire census line, a YTLLogD, so it is present exactly when Debug is.
+  # Do NOT use "[YTL]" here: release ships Error and Warn, so that prefix survives on purpose.
+  post)    BUILD_ARGS=(ADDITIONAL_CFLAGS=-DYTL_POST_DEBUG);   MARKER='FIRE %s %s'; WANT=some; SUFFIX=postdbg ;;
+  release) BUILD_ARGS=();                                     MARKER='FIRE %s %s'; WANT=none; SUFFIX=release ;;
   *)    echo "!! MODE must be 'flag', 'post' or 'release' (got '$MODE')"; exit 1 ;;
 esac
 OUT="${2:-${IN%.ipa}_${SUFFIX}.ipa}"
@@ -54,7 +61,7 @@ case "$MEMBER" in
 esac
 DYLIB="$WORK/Library/MobileSubstrate/DynamicLibraries/YTLite.dylib"
 [ -f "$DYLIB" ] || { echo "!! no YTLite.dylib in $DEB"; exit 1; }
-marks=$(strings -a "$DYLIB" | grep -c "$MARKER" || true)
+marks=$(strings -a "$DYLIB" | grep -cF -- "$MARKER" || true)
 if [ "$WANT" = none ]; then
   [ "$marks" -eq 0 ] || { echo "!! release dylib carries $marks $MARKER markers -- a debug flag leaked in"; exit 1; }
   echo "==> 0 $MARKER markers in the built dylib (clean release)"
@@ -77,7 +84,7 @@ cp "$DYLIB" "$WORK/stage/Payload/YouTube.app/Frameworks/YTLite.dylib"
 
 # Prove the swap actually landed -- this is exactly the failure mode the line above fixes.
 unzip -p "$OUT_ABS" "Payload/YouTube.app/Frameworks/YTLite.dylib" > "$WORK/verify.dylib"
-vmarks=$(strings -a "$WORK/verify.dylib" | grep -c "$MARKER" || true)
+vmarks=$(strings -a "$WORK/verify.dylib" | grep -cF -- "$MARKER" || true)
 # In release the marker count cannot prove the swap landed (0 is also what the OLD dylib would
 # give), so cmp against the freshly built one is the only real proof. It is the authoritative
 # check in every mode -- the marker count just names the failure more usefully when it differs.
