@@ -2040,7 +2040,7 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 - (id)watchNextResponse;
 - (id)playlistEngagementPanelSupportedRenderers;
 - (id)playlistPanelUpdateDelegate;
-- (void)updatePlaylistPanelContents:(id)contents;
+- (void)updatePlaylistPanelContents:(NSArray *)contentsArray;  // the ARRAY, not the renderer
 - (NSUInteger)videoIndex;
 - (BOOL)isEndOfPlaylist;
 - (BOOL)isPlaylistEngagementPanelVisible;   // BOOL property: the GETTER carries the is- prefix
@@ -2241,7 +2241,25 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
     // owns `id.watch_next.view`). That delegate IS set -- the two earlier readings of nil were
     // taken before it was assigned -- so there is a real presenter here to talk to.
     id<YTLNativeQueueChain> p2 = (id<YTLNativeQueueChain>)panel;
-    id contents = [p2 respondsToSelector:@selector(playlistPanelRenderer)] ? [p2 playlistPanelRenderer] : nil;
+    // -updatePlaylistPanelContents: takes the contentsARRAY, not the renderer that holds it.
+    // This cost a crash loop and three .ips files to learn. YouTube's own call is
+    // -[YTPlaylistPanelController updateSelectedVideoIndex] (0x1016d0b7c):
+    //
+    //     IVar1 = fullPlaylistPanelRenderer(self);
+    //     IVar1 = contentsArray(IVar1);              <-- unwraps it
+    //     updatePlaylistPanelContents_(ivar 0xb0, IVar1);
+    //
+    // We handed over the whole YTIPlaylistPanelRenderer. The receiver stores it as a collection
+    // and something downstream sends it -count, which a GPBMessage does not answer: SIGABRT with
+    // "-[YTIPlaylistPanelRenderer count]: unrecognized selector". The .ips redacts the class
+    // (`-[%s %s]`), so this was only ever nameable because YTLFlagDiag's doesNotRecognizeSelector:
+    // swizzle writes it down before the abort -- that hook earned its keep here.
+    //
+    // Guard the unwrap: a renderer with no contents yields nil and we push nothing, which is the
+    // right outcome. Never pass the renderer through "just in case" -- that is the bug.
+    id renderer = [p2 respondsToSelector:@selector(playlistPanelRenderer)] ? [p2 playlistPanelRenderer] : nil;
+    id contents = [renderer respondsToSelector:@selector(contentsArray)]
+                ? [(id<YTLNativeQueueChain>)renderer contentsArray] : nil;
     id upd = [p2 respondsToSelector:@selector(playlistPanelUpdateDelegate)] ? [p2 playlistPanelUpdateDelegate] : nil;
     if (upd && contents && [upd respondsToSelector:@selector(updatePlaylistPanelContents:)]) {
         @try {
@@ -2255,7 +2273,7 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
         YTLLogW(YTLCatQueue, @"native-queue: nothing pushed -- delegate=%@ contents=%@ "
                              @"(queue=%lu, panel=%@) -- too early, or nothing to send",
                 upd ? NSStringFromClass([upd class]) : @"nil",
-                contents ? NSStringFromClass([contents class]) : @"nil",
+                contents ? NSStringFromClass([contents class]) : @"nil",   // the array, not the renderer
                 (unsigned long)after, NSStringFromClass([panel class]));
     }
 
@@ -2802,8 +2820,13 @@ static void ytlLatchPanel(id panel) {
         // presentation side has no reason to perform on its own.
         if ([presenter respondsToSelector:@selector(updatePlaylistPanelContents:)]) {
             @try {
+                // contentsArray, NOT the renderer -- see the unwrap in
+                // ytlNativeQueueEnsurePanelVisible for why this exact line crashed the app.
+                id rend = [pc respondsToSelector:@selector(playlistPanelRenderer)]
+                        ? [pc playlistPanelRenderer] : nil;
                 [(id<YTLNativeQueueChain>)presenter updatePlaylistPanelContents:
-                    [pc respondsToSelector:@selector(playlistPanelRenderer)] ? [pc playlistPanelRenderer] : nil];
+                    [rend respondsToSelector:@selector(contentsArray)]
+                        ? [(id<YTLNativeQueueChain>)rend contentsArray] : nil];
                 YTLLogW(YTLCatQueue, @"native-queue: pushed panel contents after wiring");
             } @catch (NSException *e) {
                 YTLLogE(YTLCatQueue, @"native-queue: push after wiring threw %@ -- %@", e.name, e.reason);
