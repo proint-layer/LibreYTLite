@@ -146,18 +146,24 @@ Identifiers change across YouTube releases, so re-derive them from the actual bi
      runtime. `YTIPlaylistPanelRenderer_PlaylistPanelVideoSupportedRenderers` has one method
      (`+descriptor`) and zero ivars, yet `setValue:forKey:@"playlistPanelVideoRenderer"` is
      correct — the field name is in the binary as a descriptor string, not as a selector.
-     **But reach them by MESSAGE SEND, not KVC.** A `@dynamic` field only exists once
-     `+resolveInstanceMethod:` has been asked for it, and neither KVC's setter lookup nor
-     `respondsToSelector:` triggers the resolver — an ordinary message send does. So KVC on a GPB
-     field works only when something else happened to resolve that accessor first, which makes it
-     *order-dependent*: it works until it doesn't. Setting
-     `singleColumnPlaylistPanelRenderer` on `YTIWatchNextResponse` by `setValue:forKey:` threw
-     `NSUnknownKeyException` on a field that `-setSingleColumnPlaylistPanelRenderer:` sets fine.
-     Declare the accessor in a protocol and send it. Then **read the field back** (`has…`) rather
-     than assuming the write landed — a silent no-op otherwise looks exactly like a gate refusing
-     you further downstream, and those need opposite fixes.
-     Also note the app may only ever *read* a field it can perfectly well set: no setter call site
-     appears anywhere in the binary for this one, because the server fills it.
+     **But a `foo`/`hasFoo` pair is not proof that `foo` IS a field.** Some of these are
+     hand-written read-only convenience getters over a nested path, and they are indistinguishable
+     from real fields at the call site. `-[YTIWatchNextResponse singleColumnPlaylistPanelRenderer]`
+     (`0x10438ea88`) is just `contents.singleColumnWatchNextResults.playlist.playlist`, and its
+     `has…` twin (`0x10438f67c`) tests `…playlist.rendererOneOfCase == 0x3049158`. There is no
+     field of that name, so there is no generated setter and nothing for KVC to find: writing it
+     needs the real path, ending in the oneof member (`setPlaylist:`).
+     **Read the getter's body before trying to write a field.** Two attempts failed here —
+     `setValue:forKey:` with `NSUnknownKeyException`, then `-setSingleColumn…:` with
+     `unrecognized selector` — and the first was mis-explained in this very file as a KVC-vs-
+     `@dynamic` resolver-ordering problem, which is a plausible mechanism that happens to be the
+     wrong one. Two different exceptions with one cause; the decompile settles it in a minute and
+     guessing from the symptom cost two device round-trips.
+     Then **read the field back** (`has…`) rather than assuming the write landed — GPB
+     auto-creates intermediate submessages but only attaches them to the parent once a field is
+     set, and a silent no-op otherwise looks exactly like a gate refusing you further downstream.
+     Also note the app may only ever *read* something it never writes, so no setter call site will
+     appear in the binary either way.
   2. **Server-delivered EML identifiers** (`id.ui.backstage.post`, …) arrive in the response
      payload and are assembled into node descriptions at runtime. *All four* fragments of
      `ytlDescIsPost` are absent from the 21.36.6 binary while the matcher works on device.

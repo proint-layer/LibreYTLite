@@ -2055,12 +2055,17 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 // controller). Those two facts are the whole feature.
 - (id)playlistEngagementPanelSupportedRenderers;
 - (id)singleColumnPlaylistPanelRenderer;
-// GPB generates BOTH of these as @dynamic, resolved from the field descriptor on first message
-// send. The app's own code only ever READS the field (server data fills it), so no setter call
-// site appears anywhere in the binary -- which is §7's rule again: a missing call site is not a
-// missing method.
-- (void)setSingleColumnPlaylistPanelRenderer:(id)renderer;
+// NOT a protobuf field, despite reading like one. Both are hand-written read-only convenience
+// getters over a nested path (YTIWatchNextResponse.m, 0x10438ea88 / 0x10438f67c):
+//     singleColumnPlaylistPanelRenderer  = contents.singleColumnWatchNextResults.playlist.playlist
+//     hasSingleColumnPlaylistPanelRenderer = …playlist.rendererOneOfCase == 0x3049158
+// There is no field by that name, so there is no setter and nothing for KVC to find either.
+// To write it, walk the real path and set the oneof member at the end.
 - (BOOL)hasSingleColumnPlaylistPanelRenderer;
+- (id)contents;
+- (id)singleColumnWatchNextResults;
+- (id)playlist;                     // on two different classes in the chain; same selector
+- (void)setPlaylist:(id)playlist;   // the oneof member; setting it sets rendererOneOfCase
 - (void)updateWithWatchNextResponse:(id)response;
 - (id)queueItemsController;
 // YTQueueControllerObserver -- the callbacks YouTube itself sends when a queue changes.
@@ -2512,30 +2517,48 @@ static void ytlNativeQueueInstallEngagementPanel(const char *why) {
                     resp != nil, renderer != nil, why);
             return;
         }
-        // SET IT BY MESSAGE SEND, NOT KVC.
+        // WRITE THE REAL PATH. There is no field called singleColumnPlaylistPanelRenderer.
         //
-        // The first version used setValue:forKey: and threw NSUnknownKeyException on device:
-        //   [<YTIWatchNextResponse> setValue:forUndefinedKey:]: this class is not key value
-        //   coding-compliant for the key singleColumnPlaylistPanelRenderer
-        // ...on a field that is perfectly settable. GPB fields are @dynamic and only come into
-        // existence when +resolveInstanceMethod: is asked for them. KVC's setter lookup does not
-        // trigger the resolver, so KVC sees nothing; an ordinary message send does, so it works.
+        // Two wrong attempts before this one, both failing for the SAME reason and neither
+        // saying so:
+        //   setValue:forKey:  -> NSUnknownKeyException (not KVC-compliant)
+        //   setSingleColumn…: -> NSInvalidArgumentException (unrecognized selector)
+        // I read the first as "GPB fields need a message send, not KVC" and wrote that into
+        // AGENTS.md. Wrong: the accessor is not a protobuf field at all. It is a hand-written
+        // read-only convenience getter over a nested path (0x10438ea88):
+        //     contents.singleColumnWatchNextResults.playlist.playlist
+        // with its has… twin (0x10438f67c) testing …playlist.rendererOneOfCase == 0x3049158.
+        // No field, so no generated setter and nothing for KVC to find. A plausible mechanism
+        // that explains the symptom is not the same as the mechanism, and I shipped the guess.
         //
-        // That also explains why AGENTS.md §7 records KVC working for playlistPanelVideoRenderer:
-        // it does -- once something else has already resolved that accessor. Which means KVC on a
-        // GPB field is order-dependent, i.e. it works until it doesn't. Message send always.
-        if (![resp respondsToSelector:@selector(setSingleColumnPlaylistPanelRenderer:)]) {
-            // respondsToSelector: does not run the resolver either, so this is advisory, not
-            // decisive -- try the send regardless and let the readback below be the judge.
-            YTLLogD(YTLCatQueue, @"panel: %@ does not advertise the setter; sending anyway",
-                    NSStringFromClass([resp class]));
+        // So walk the chain and set the oneof member at the far end. GPB getters auto-create the
+        // intermediate submessages; an auto-created one only attaches to its parent once a field
+        // is set on it, which the final setPlaylist: does. The readback below is what confirms
+        // that actually happened -- it is not decoration.
+        id<YTLNativeQueueChain> node = nil; NSString *broke = nil;
+        if (![resp respondsToSelector:@selector(contents)]) broke = @"contents";
+        else {
+            node = [(id<YTLNativeQueueChain>)resp contents];
+            if (![node respondsToSelector:@selector(singleColumnWatchNextResults)])
+                broke = @"singleColumnWatchNextResults";
+            else {
+                node = [node singleColumnWatchNextResults];
+                if (![node respondsToSelector:@selector(playlist)]) broke = @"playlist";
+                else node = [node playlist];
+            }
+        }
+        if (broke || !node || ![node respondsToSelector:@selector(setPlaylist:)]) {
+            // Name the link that broke. "could not set the renderer" sends the next person down
+            // the whole chain by hand; naming the hop points straight at the rename.
+            YTLLogW(YTLCatQueue, @"panel: watch-next path broke at %@ -- the nested route to "
+                                 @"singleColumnPlaylistPanelRenderer moved [%s]",
+                    broke ?: @"setPlaylist:", why);
+            return;
         }
         @try {
-            [(id<YTLNativeQueueChain>)resp setSingleColumnPlaylistPanelRenderer:renderer];
+            [node setPlaylist:renderer];
         } @catch (NSException *e) {
-            YTLLogE(YTLCatQueue, @"panel: setSingleColumnPlaylistPanelRenderer: threw %@ -- %@; "
-                                 @"the field name moved or the class is not the response",
-                    e.name, e.reason);
+            YTLLogE(YTLCatQueue, @"panel: setPlaylist: threw %@ -- %@", e.name, e.reason);
             return;
         }
         // ASK, do not assume. A setter that silently no-ops would otherwise look identical to a
