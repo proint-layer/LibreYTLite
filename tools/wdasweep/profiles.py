@@ -23,9 +23,22 @@ PROFILES = {
     "pipnobg": "all=off\non=pipReentryFix,pipDiagLog\noff=backgroundPlayback\nlabel=pipnobg",
     "nav":   "all=on\noff=%s\nlabel=nav" % NAV_BLOCKERS,
     "off":   "all=off\nlabel=off",
+    # Force NOTHING. The device keeps whatever the user actually has set.
+    #
+    # Every other profile here exists to maximise flag COVERAGE, and all=on is the right tool for
+    # that. It is the wrong tool for reproducing a bug report: all=on switched on
+    # adoptNativeQueueRows, which the registered default has OFF, so a panel run under `nav` drove
+    # the adopt path while the user's phone drives the suppress-and-inject path. Same build,
+    # different app, and the journey's findings did not transfer.
+    #
+    # Use this whenever the question is "does what the user described happen", rather than
+    # "is this flag reachable".
+    "user":  "label=user",
 }
 
 PLAN = [
+    # Bug-reproduction first and under the user's own settings -- see the "user" profile.
+    ("user",  ["panel"]),
     ("nav",   ["feed", "watch", "fullscreen", "pip", "menu", "share", "shorts", "settings"]),
     ("allon", ["feed", "watch", "pip"]),
 ]

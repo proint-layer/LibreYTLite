@@ -2476,7 +2476,12 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
     if (upd && contents && [upd respondsToSelector:@selector(updatePlaylistPanelContents:)]) {
         @try {
             [(id<YTLNativeQueueChain>)upd updatePlaylistPanelContents:contents];
-            YTLLogW(YTLCatQueue, @"native-queue: PUSHED %lu row(s) to %@ -- shouldShow now %d",
+            // Debug, not Warn. This fires on every rebuild -- six times in forty seconds in the
+            // 4.9.43 capture -- and nothing about it is drift or a failed feature. It was Warn
+            // back when a successful push was the question; now that the panel works it is just
+            // the routine path, and leaving it at Warn drowns the real signals in a release
+            // capture, which is the exact mistake §9 warns about.
+            YTLLogD(YTLCatQueue, @"native-queue: PUSHED %lu row(s) to %@ -- shouldShow now %d",
                     (unsigned long)after, NSStringFromClass([upd class]), [p2 shouldShowPlaylist]);
         } @catch (NSException *e) {
             YTLLogE(YTLCatQueue, @"native-queue: updatePlaylistPanelContents: threw %@ -- %@", e.name, e.reason);
