@@ -104,21 +104,61 @@ void ytlLogEmit(YTLLogLevel level, YTLLogCat cat, const char *file, int line, NS
     const char *lvl = (level <= YTLLogLevelTrace) ? kYTLLogLevelNames[level] : "???";
     const char *catName = (cat < YTLCatCount) ? kYTLLogCatNames[cat] : "?";
 
-    // os_log for the live stream. %{public}@ because plain NSLog (and a non-public os_log format)
-    // redacts dynamic values as <private>, which turns every interesting line into noise.
-    os_log(ytlLogHandle(), "[YTL] %{public}s %{public}s %{public}s:%{public}d %{public}@",
-           lvl, catName, file, line, message);
+    // RE-ENTRY GUARD. This is a launch-crash fix, not tidiness.
+    //
+    // Everything below this point can call back into us. The NSDateFormatter dispatch_once runs
+    // `[NSDateFormatter new]`, which resolves the current locale, which reads the MAIN BUNDLE's
+    // infoDictionary -- and Sideloading.x hooks -[NSBundle infoDictionary]. That hook's YTLFIRE
+    // then calls ytlLogEmit again, on this thread, while that very dispatch_once is still
+    // running. dispatch_once traps on recursion, so the app dies with SIGILL at launch.
+    //
+    // The fingerprint is unmistakable once you know it: os_log shows exactly two lines --
+    // `FIRE NSBundle bundleIdentifier`, then `FIRE NSBundle infoDictionary` -- and then nothing,
+    // with Documents/YTLite.log never created. The os_log call happens BEFORE the formatter, so
+    // both lines escape; the trap is between the second one and the first file write.
+    //
+    // Found the honest way: 4.9.26 (no YTLFIRE -- the macro arrives in 2799f94) runs fine on the
+    // same phone that 4.9.31, 4.9.32 and 4.9.35 all die on. That is a debug-floor-only crash,
+    // because YTLFIRE compiles out of release -- which is also why I twice blamed the census
+    // build, then the simulator, and was wrong both times. Credit to the analysis-box session for
+    // pinning it on the logger rather than on either.
+    //
+    // Guarding HERE rather than converting each once-site is deliberate: it covers the two sites
+    // below, ytlLogFilePath's, and any added later. It matters in release too -- a Warn or Error
+    // logged from any hook on the NSBundle / NSLocale / NSFileManager path reaches the same code.
+    static __thread BOOL inLog;
+    if (inLog) {
+        // Do NOT take the normal path: the once-blocks above us are mid-flight on this thread.
+        // OS_LOG_DEFAULT needs no handle, no formatter and no file, so the nested line survives
+        // rather than vanishing -- which matters, because YTLFIRE fires once per hook and a
+        // swallowed line would mean that hook is never recorded at all.
+        os_log(OS_LOG_DEFAULT, "[YTL] %{public}s %{public}s %{public}s:%{public}d %{public}@ (nested)",
+               lvl, catName, file, line, message);
+        return;
+    }
+    inLog = YES;
+    @try {
+        // os_log for the live stream. %{public}@ because plain NSLog (and a non-public os_log
+        // format) redacts dynamic values as <private>, turning every interesting line into noise.
+        os_log(ytlLogHandle(), "[YTL] %{public}s %{public}s %{public}s:%{public}d %{public}@",
+               lvl, catName, file, line, message);
 
-    static NSDateFormatter *df;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        df = [NSDateFormatter new];
-        df.dateFormat = @"MM-dd HH:mm:ss.SSS";
-    });
-    NSString *stamp;
-    @synchronized (df) { stamp = [df stringFromDate:[NSDate date]]; }
-    ytlLogAppend([NSString stringWithFormat:@"%@ %s %-8s %s:%d  %@\n",
-                  stamp, lvl, catName, file, line, message]);
+        static NSDateFormatter *df;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            df = [NSDateFormatter new];
+            df.dateFormat = @"MM-dd HH:mm:ss.SSS";
+        });
+        NSString *stamp;
+        @synchronized (df) { stamp = [df stringFromDate:[NSDate date]]; }
+        ytlLogAppend([NSString stringWithFormat:@"%@ %s %-8s %s:%d  %@\n",
+                      stamp, lvl, catName, file, line, message]);
+    } @finally {
+        // @finally, not a plain assignment: one throw on the way through would otherwise leave
+        // this thread permanently unable to log, which is a silent failure that looks exactly
+        // like "the feature stopped firing".
+        inLog = NO;
+    }
 }
 
 NSString *ytlLogLevelName(YTLLogLevel level) {
