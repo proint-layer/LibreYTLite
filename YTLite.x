@@ -2385,6 +2385,11 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
         id pr = [[%c(YTIPlaylistPanelRenderer) alloc] init];
         NSMutableArray *contents = [NSMutableArray array];
         NSUInteger playingAt = NSUIntegerMax;
+        // The player's own answer, with the cached global only as a fallback for when no player
+        // is up yet (queueing from a cold feed).
+        NSString *live = (gYTLPlayer && [gYTLPlayer respondsToSelector:@selector(contentVideoID)])
+                       ? [gYTLPlayer contentVideoID] : nil;
+        if (!live.length) live = gYTLLastActiveVID;
         for (NSUInteger i = 0; i < after; i++) {
             id qItem = [items respondsToSelector:@selector(objectAtIndexedSubscript:)]
                      ? [items objectAtIndexedSubscript:i] : nil;
@@ -2393,8 +2398,15 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
             if (!vr) continue;
             // Note which row is the one actually on screen, so the highlight can be told the
             // truth below instead of keeping whatever index it had from a previous watch.
-            if (gYTLLastActiveVID.length && [vr respondsToSelector:@selector(videoId)]
-                && [[(id<YTLNativeQueueChain>)vr videoId] isEqualToString:gYTLLastActiveVID])
+            //
+            // ASK THE PLAYER, do not trust gYTLLastActiveVID. That global is updated by
+            // -didActivateNewPlaybackWithContentVideo:, and NOTHING orders that callback against
+            // the watch-setup rebuild that runs this loop. When the rebuild won the race it read
+            // the PREVIOUS video, pointed nowPlayingIndex at its slot, and the paddle then played
+            // that slot + 1 -- the video you had just finished. Reported from the device as
+            // "pressing next repeated a video", and it was this, not YouTube.
+            if (live.length && [vr respondsToSelector:@selector(videoId)]
+                && [[(id<YTLNativeQueueChain>)vr videoId] isEqualToString:live])
                 playingAt = contents.count;
             id wrap = [[%c(YTIPlaylistPanelRenderer_PlaylistPanelVideoSupportedRenderers) alloc] init];
             [wrap setValue:vr forKey:@"playlistPanelVideoRenderer"];
@@ -3664,6 +3676,13 @@ void autoSkipShorts(YTPlayerViewController *self, YTSingleVideoController *video
     YTLLogD(YTLCatQueue, @"activate: self=%p vid=%@ expecting=%d", self, vid, gYTLExpectingQueueLoad);
     if ([vid isEqualToString:gYTLLastActiveVID]) return; // same video re-activating -- nothing to do
     gYTLLastActiveVID = [vid copy];
+
+    // A new video is playing, so the panel's highlight and the queue's index are both stale RIGHT
+    // NOW. Rebuilding here rather than only at watch setup is what makes "play next" move the
+    // list: the device report was "playing next doesn't update the list", and the reason is that
+    // nothing refreshed it at the moment the video changed -- watch setup had already run, with
+    // the old video still current.
+    if (ytlBool(@"nativeQueue")) ytlNativeQueueEnsurePanelVisible();
 
     // Engage the queue only for videos WE started from it; any other new video (the user opened
     // something else) disengages, so a stale queue can't hijack unrelated playback.
