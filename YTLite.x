@@ -1545,6 +1545,52 @@ static BOOL ytlRotationLockActive(YTAppViewControllerImpl *appVC) {
 
 // The list itself. @synchronized on everything because feed cells and the player
 // poke it from different threads. Deduped: adding a video twice is a no-op.
+// ONE metadata store for both queue UIs.
+//
+// The queue sheet already fetched titles from YouTube's oEmbed endpoint and cached them in the
+// view controller. The native panel needs the same three strings, and a second private cache
+// would mean the two lists could disagree about the same video -- so it lives here instead and
+// both read it.
+//
+// Why oEmbed at all: the long-press gives us a videoID lifted from the cell's thumbnail URL and
+// nothing else. The cell's own title is an ASDK node's text, which is exactly the kind of thing
+// that moves between YouTube releases; a documented endpoint that takes a videoID does not.
+static NSMutableDictionary<NSString *, NSString *> *gYTLMetaTitle;
+static NSMutableDictionary<NSString *, NSString *> *gYTLMetaChannel;
+static void ytlNativeQueueInstallEngagementPanel(const char *why);   // defined below
+
+// Thumbnails need no fetch: the URL is derivable from the videoID. mqdefault is a clean 16:9
+// crop (320x180); hqdefault is 4:3 with black bars.
+static NSString *ytlThumbURLForVideoID(NSString *videoID) {
+    return videoID.length ? [NSString stringWithFormat:@"https://i.ytimg.com/vi/%@/mqdefault.jpg", videoID] : nil;
+}
+
+// Fetch once per video, then tell anyone who cares. `done` runs on the main thread.
+static void ytlQueueMetaFetch(NSString *videoID, void (^done)(void)) {
+    if (!videoID.length) return;
+    if (!gYTLMetaTitle) { gYTLMetaTitle = [NSMutableDictionary dictionary]; gYTLMetaChannel = [NSMutableDictionary dictionary]; }
+    if (gYTLMetaTitle[videoID]) { if (done) done(); return; }
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:
+        @"https://www.youtube.com/oembed?url=https://youtu.be/%@&format=json", videoID]];
+    if (!url) return;
+    [[NSURLSession.sharedSession dataTaskWithURL:url completionHandler:^(NSData *data, __unused NSURLResponse *r, __unused NSError *e) {
+        if (!data) return;
+        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (![json isKindOfClass:NSDictionary.class]) return;
+        NSString *title = json[@"title"], *channel = json[@"author_name"];
+        if (![title isKindOfClass:NSString.class] || !title.length) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            gYTLMetaTitle[videoID] = title;
+            if ([channel isKindOfClass:NSString.class] && channel.length) gYTLMetaChannel[videoID] = channel;
+            YTLLogD(YTLCatQueue, @"meta: %@ -> %@", videoID, title);
+            // The panel was built before this arrived, so its rows are showing the videoID
+            // placeholder. Rebuild them now that there is something better to show.
+            ytlNativeQueueInstallEngagementPanel("metadata arrived");
+            if (done) done();
+        });
+    }] resume];
+}
+
 @interface YTLQueueManager : NSObject
 + (instancetype)shared;
 - (BOOL)enqueue:(NSString *)videoID;       // append ("play last"); NO if already present
@@ -1873,25 +1919,15 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 }
 
 - (void)fetchTitleFor:(NSString *)videoID {
-    if (_titles[videoID]) return;
-    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://www.youtube.com/oembed?url=https://youtu.be/%@&format=json", videoID]];
-    if (!url) return;
+    // Delegates to the shared store so the sheet and the native panel cannot disagree about the
+    // same video. The local dictionaries stay as the table's read path.
     __weak typeof(self) ws = self;
-    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:url completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        if (!data) return;
-        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        if (![json isKindOfClass:[NSDictionary class]]) return;
-        NSString *title = json[@"title"];
-        NSString *channel = json[@"author_name"];
-        if (![title isKindOfClass:[NSString class]] || !title.length) return;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(ws) ss = ws; if (!ss) return;
-            ss->_titles[videoID] = title;
-            if ([channel isKindOfClass:[NSString class]] && channel.length) ss->_channels[videoID] = channel;
-            [ss->_table reloadData];
-        });
-    }];
-    [task resume];
+    ytlQueueMetaFetch(videoID, ^{
+        __strong typeof(ws) ss = ws; if (!ss) return;
+        if (gYTLMetaTitle[videoID])   ss->_titles[videoID]   = gYTLMetaTitle[videoID];
+        if (gYTLMetaChannel[videoID]) ss->_channels[videoID] = gYTLMetaChannel[videoID];
+        [ss->_table reloadData];
+    });
 }
 
 - (void)loadThumbFor:(NSString *)videoID atIndexPath:(NSIndexPath *)ip {
@@ -2193,6 +2229,44 @@ static id<YTLNativeQueueChain> ytlNativeQueueItems(NSString **why, id *panelOut)
 // that decide playback; title/byline only decide what the panel row reads. The readonly videoId
 // and navigationEndpoint in a class dump are the YTClientBindingData PROTOCOL's declarations --
 // the class's own are readwrite, which is what makes this constructible at all.
+// A YTIFormattedString carrying one plain string. Every text field on the row renderer is one of
+// these -- a bare NSString will not do, and assigning one draws nothing rather than failing.
+static id ytlFormattedString(NSString *s) {
+    Class cls = %c(YTIFormattedString);
+    if (!cls || !s.length) return nil;
+    id f = [[cls alloc] init];
+    if (![f respondsToSelector:@selector(setSimpleText:)]) return nil;
+    [f setValue:s forKey:@"simpleText"];
+    return f;
+}
+
+static id ytlThumbnailDetails(NSString *videoID) {
+    Class dCls = %c(YTIThumbnailDetails), tCls = %c(YTIThumbnailDetails_Thumbnail);
+    NSString *u = ytlThumbURLForVideoID(videoID);
+    if (!dCls || !tCls || !u) return nil;
+    id thumb = [[tCls alloc] init];
+    // The field is `URL`, not `url` -- GPB keeps the upper-case spelling here, and the lower-case
+    // guess silently sets nothing.
+    [thumb setValue:u forKey:@"URL"];
+    [thumb setValue:@320 forKey:@"width"];
+    [thumb setValue:@180 forKey:@"height"];
+    id details = [[dCls alloc] init];
+    id arr = [details valueForKey:@"thumbnailsArray"];
+    if ([arr respondsToSelector:@selector(addObject:)]) [(NSMutableArray *)arr addObject:thumb];
+    return details;
+}
+
+// Build a row the panel can actually DRAW.
+//
+// The first version set only videoId and navigationEndpoint. That is enough for the queue to
+// hold the video and for the panel to show the right NUMBER of rows -- which is exactly what the
+// device showed: two rows, correct count, correct now-playing dot, and both of them blank grey
+// placeholders with no title, channel or duration. A row renderer with no text fields renders as
+// an empty row rather than refusing to render, so nothing anywhere reports a problem.
+//
+// Title falls back to the videoID rather than staying nil: a row reading "fx2dqfTjTRQ" is ugly
+// but it is visibly OUR row, and it tells the next person the wiring works and only the metadata
+// is late. A blank row cannot distinguish those two.
 static id ytlBuildPanelVideoRenderer(NSString *videoID) {
     Class cls = %c(YTIPlaylistPanelVideoRenderer);
     if (!cls) return nil;
@@ -2201,6 +2275,21 @@ static id ytlBuildPanelVideoRenderer(NSString *videoID) {
     YTICommand *endpoint = [%c(YTICommand) watchNavigationEndpointWithVideoID:videoID];
     if (endpoint && [r respondsToSelector:@selector(setNavigationEndpoint:)])
         [r setValue:endpoint forKey:@"navigationEndpoint"];
+
+    id title = ytlFormattedString(gYTLMetaTitle[videoID] ?: videoID);
+    if (title && [r respondsToSelector:@selector(setTitle:)]) [r setValue:title forKey:@"title"];
+    NSString *chan = gYTLMetaChannel[videoID];
+    if (chan.length) {
+        id by = ytlFormattedString(chan);
+        if (by && [r respondsToSelector:@selector(setShortBylineText:)]) [r setValue:by forKey:@"shortBylineText"];
+        id by2 = ytlFormattedString(chan);
+        if (by2 && [r respondsToSelector:@selector(setLongBylineText:)]) [r setValue:by2 forKey:@"longBylineText"];
+    }
+    id thumb = ytlThumbnailDetails(videoID);
+    if (thumb && [r respondsToSelector:@selector(setThumbnail:)]) [r setValue:thumb forKey:@"thumbnail"];
+
+    // Kick the fetch if we are showing the placeholder. It re-installs the panel when it lands.
+    if (!gYTLMetaTitle[videoID]) ytlQueueMetaFetch(videoID, nil);
     return r;
 }
 
