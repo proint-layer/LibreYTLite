@@ -1,6 +1,5 @@
 #import "YTLLog.h"
 #import <os/log.h>
-#import <pthread.h>
 #import <stdatomic.h>
 
 static NSString *const kDefaultsSuiteName = @"com.dvntm.ytlite";
@@ -19,7 +18,35 @@ static const char *const kYTLLogLevelNames[] = { "OFF", "ERR", "WRN", "INF", "DB
 // that is usually switched off. ytlLogRefreshSettings() is what makes these change.
 static _Atomic(uint8_t)  gLevel = YTLLogLevelOff;
 static _Atomic(uint32_t) gCatMask = 0xFFFFFFFFu;
-static pthread_mutex_t   gWriteLock = PTHREAD_MUTEX_INITIALIZER;
+// The file sink runs on its own serial queue, and nothing else touches these two.
+//
+// It used to be a pthread mutex held across Foundation file I/O, with an open-seek-write-close
+// per LINE. Two problems, one of them severe:
+//
+//  1. Cost. At Debug with every hook firing, that is thousands of synchronous file syscalls, each
+//     one blocking whichever thread happened to log -- including the main thread, inside a hook,
+//     inside YouTube's own call stack. On a slow target it stops looking like logging overhead
+//     and starts looking like the app has hung, at near-zero CPU, because everything is parked in
+//     I/O rather than burning cycles.
+//  2. A lock held across Foundation calls is the classic deadlock shape: anything that file I/O
+//     waits on which in turn logs is a cycle. The re-entry guard in ytlLogEmit stops the
+//     SAME-thread case, and cannot stop the cross-thread one.
+//
+// A serial queue fixes both: callers never block, writes stay ordered, no lock is held across
+// anything, and the handle is opened once instead of per line.
+//
+// The trade: lines still queued when the process dies are lost. That is acceptable precisely
+// because os_log is emitted SYNCHRONOUSLY on the calling thread before we ever get here -- a live
+// `log stream` still sees every line, including the last one before a crash. The file is the
+// harness-pull convenience, not the crash-forensics path.
+static dispatch_queue_t  gLogQ;
+static NSFileHandle     *gLogFH;
+
+static dispatch_queue_t ytlLogQueue(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gLogQ = dispatch_queue_create("com.dvntm.ytlite.log", DISPATCH_QUEUE_SERIAL); });
+    return gLogQ;
+}
 
 static os_log_t ytlLogHandle(void) {
     static os_log_t log;
@@ -87,17 +114,24 @@ BOOL ytlLogEnabled(YTLLogLevel level, YTLLogCat cat) {
 // that survives a hard crash, and the crash is usually the thing you wanted the log for.
 static void ytlLogAppend(NSString *line) {
     NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-    NSString *path = ytlLogFilePath();
-    pthread_mutex_lock(&gWriteLock);
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-    if (fh) {
-        @try { [fh seekToEndOfFile]; [fh writeData:data]; }
-        @catch (__unused NSException *e) {}
-        [fh closeFile];
-    } else {
-        [data writeToFile:path atomically:YES];
-    }
-    pthread_mutex_unlock(&gWriteLock);
+    if (!data.length) return;
+    // Hand off and return. The caller is inside a hook inside YouTube's call stack; it has no
+    // business waiting on a disk.
+    dispatch_async(ytlLogQueue(), ^{
+        if (!gLogFH) {
+            NSString *path = ytlLogFilePath();
+            if (!path) return;
+            if (![NSFileManager.defaultManager fileExistsAtPath:path])
+                [[NSData data] writeToFile:path atomically:YES];
+            gLogFH = [NSFileHandle fileHandleForWritingAtPath:path];
+            [gLogFH seekToEndOfFile];
+        }
+        // Drop the handle on failure rather than wedging: the container can be replaced under a
+        // running app (every reinstall gives a fresh one on the simulator), and a stale handle
+        // would silently swallow every line from then on. Nil means "reopen next time".
+        @try { [gLogFH writeData:data]; }
+        @catch (__unused NSException *e) { gLogFH = nil; }
+    });
 }
 
 void ytlLogEmit(YTLLogLevel level, YTLLogCat cat, const char *file, int line, NSString *message) {
@@ -174,7 +208,11 @@ YTLLogLevel ytlLogCompiledCeiling(void) {
 }
 
 void ytlLogReset(void) {
-    pthread_mutex_lock(&gWriteLock);
-    [[NSData data] writeToFile:ytlLogFilePath() atomically:YES];
-    pthread_mutex_unlock(&gWriteLock);
+    // Synchronous: a harness clears the log and then expects the next line it reads to be from
+    // the run it just started. Safe to block here because reset is called from setup paths, never
+    // from inside a hook, and never from the log queue itself.
+    dispatch_sync(ytlLogQueue(), ^{
+        gLogFH = nil;                       // the file is about to be replaced underneath it
+        [[NSData data] writeToFile:ytlLogFilePath() atomically:YES];
+    });
 }
