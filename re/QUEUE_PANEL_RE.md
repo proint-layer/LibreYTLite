@@ -603,3 +603,62 @@ the watch controller is where it lands.
 **Do not just flip the gate again.** An earlier session set that ivar and got a FAB that did
 nothing, for exactly the reason above: the gate was answered, the content was not. The content —
 conditions 1 and 2 — is the work.
+
+### The bail, and YouTube's own construction recipe
+
+`+[YTPlaylistPanelController playlistEngagementPanelSupportedRenderersWithWatchNextResponse:]`
+(`0x1016cda18`) opens with:
+
+```c
+if (!hasSingleColumnPlaylistPanelRenderer(response)) return 0;
+```
+
+**That is the root cause in one line.** A video with no server playlist has no
+`singleColumnPlaylistPanelRenderer` on its watch-next response, so the builder returns nil, no
+engagement panel is registered under `engagement-panel-playlist`, and the FAB's command resolves
+to nothing. Everything downstream is working correctly on nil input.
+
+Its consumer is `-[YTPlaylistPanelController updateWithWatchNextResponse:]` (`0x1016ce4f8`):
+
+```c
+ivar(0xa0) = [YTPlaylistPanelController playlistEngagementPanelSupportedRenderersWithWatchNextResponse:resp];
+…
+if (hasSingleColumnPlaylistPanelRenderer(resp))
+    [self setPlaylistPanelRenderer:resp.singleColumnPlaylistPanelRenderer];
+```
+
+So ivar 0xa0 holds the supported renderers, and the SAME response field feeds both it and the
+panel renderer.
+
+The recipe, if we ever have to build the object by hand (lines 58-100 of the builder):
+
+```objc
+elr = [YTIEngagementPanelSectionListRenderer message];
+elr.panelIdentifier = @"engagement-panel-playlist";
+elr.isPersistent = YES;  elr.resizability = 1;
+elr.veType = 0x1b1d3;    elr.disablePullRefresh = YES;
+slsr = [YTISectionListSupportedRenderers message];
+slsr.playlistPanelRenderer = <YTIPlaylistPanelRenderer>;          // ours
+[elr.content.sectionListRenderer.contentsArray addObject:slsr];
+// header.engagementPanelTitleHeaderRenderer: title, contextualInfo (playlistCounts…), menu,
+// hideBottomShadow = YES
+```
+
+### The intervention, and the trap in the obvious version
+
+Preferred: give the response the one field the builder bails on, then let YouTube build
+everything — header, menu, action buttons, VE types — rather than reimplementing 60 lines of
+protobuf. `singleColumnPlaylistPanelRenderer` is a `GPBMessage` field, so it is reachable by
+`setValue:forKey:` even though no selector for it appears in a class dump (AGENTS.md §7 trap 1,
+the same property as `playlistPanelVideoRenderer`).
+
+**Trap, found before writing any code:** the obvious way to apply it — inject the field and then
+re-call `-updateWithWatchNextResponse:` — is dangerous. That method begins with
+
+```c
+if (shouldClearQueueContextParamsForAutonav(isAutonavTransition(ivar 0x88)))
+    clearQueue(self);
+```
+
+so re-running it can **wipe the queue we just built**. Prefer calling the class builder directly
+and installing its result, which is a pure function of the response and touches nothing else.
