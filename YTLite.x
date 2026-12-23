@@ -2047,6 +2047,14 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 // (0x10150f664), and updateWithWatchNextResponse: reveals the bar with exactly that pair after
 // refreshing the panel -- so calling it after an insert is YouTube's own idiom, not a poke.
 - (void)showPlaylistMiniBarIfNeeded;
+// The engagement panel the FAB asks for by name. See re/QUEUE_PANEL_RE.md:
+// +playlistEngagementPanelSupportedRenderersWithWatchNextResponse: (0x1016cda18) returns nil
+// unless the response carries singleColumnPlaylistPanelRenderer, and
+// YTEngagementPanelContainerViewController reads the result back through
+// -playlistEngagementPanelSupportedRenderers (YTWatchController forwards it from its own panel
+// controller). Those two facts are the whole feature.
+- (id)playlistEngagementPanelSupportedRenderers;
+- (id)singleColumnPlaylistPanelRenderer;
 - (void)updateWithWatchNextResponse:(id)response;
 - (id)queueItemsController;
 // YTQueueControllerObserver -- the callbacks YouTube itself sends when a queue changes.
@@ -2456,6 +2464,69 @@ static void ytlNativeQueueRevealMiniBar(void) {
     }
 }
 
+// GIVE THE FAB SOMETHING TO OPEN.
+//
+// The mini bar does not draw a list. -[YTPlaylistMiniBarViewController
+// playlistMiniBarViewDidTapExpand:] (0x1015fd414) sends a YTIShowEngagementPanelEndpoint with
+// panelIdentifier "engagement-panel-playlist" and nothing else -- so with no panel registered
+// under that name the command resolves to nothing, the bar hides, and you get the reported
+// "tapping the fab just makes the fab disappear".
+//
+// The panel is built by +playlistEngagementPanelSupportedRenderersWithWatchNextResponse:
+// (0x1016cda18), whose FIRST line is `if (!hasSingleColumnPlaylistPanelRenderer(response))
+// return 0`. A video with no server playlist has no such field, so the builder bails and every
+// stage below it behaves correctly on nil -- which is why nothing ever logged an error.
+//
+// We are hooking, not calling an API, so we do not have to arrange for YouTube to WANT to build
+// this. We hand the builder the one field it refuses to proceed without -- our own queue's
+// renderer, the same object the panel already draws from -- and let YouTube construct the whole
+// panel: header, contextual counts, menu, VE types, action buttons. Reimplementing those sixty
+// lines of protobuf would be a worse copy of code that is already right there.
+//
+// Deliberately NOT routed through -updateWithWatchNextResponse:, which is the obvious way and a
+// trap: that method opens with `if (shouldClearQueueContextParamsForAutonav(...)) clearQueue()`
+// and can wipe the queue we just built. The class builder is a pure function of the response, so
+// calling it directly touches nothing else.
+static void ytlNativeQueueInstallEngagementPanel(const char *why) {
+    id<YTLNativeQueueChain> panel = gYTLPanelController;
+    if (!panel || !ytlBool(@"nativeQueue")) return;
+    Class cls = %c(YTPlaylistPanelController);
+    if (![cls respondsToSelector:@selector(playlistEngagementPanelSupportedRenderersWithWatchNextResponse:)]) {
+        YTLLogW(YTLCatQueue, @"panel: +playlistEngagementPanelSupportedRenderersWithWatchNextResponse: "
+                             @"is gone -- the FAB has nothing to open and cannot be given anything");
+        return;
+    }
+    @try {
+        if (![panel respondsToSelector:@selector(watchNextResponse)]
+         || ![panel respondsToSelector:@selector(fullPlaylistPanelRenderer)]) return;
+        id resp = [panel watchNextResponse];
+        id renderer = [panel fullPlaylistPanelRenderer];
+        if (!resp || !renderer) {
+            YTLLogD(YTLCatQueue, @"panel: nothing to install yet (resp=%d renderer=%d) [%s]",
+                    resp != nil, renderer != nil, why);
+            return;
+        }
+        // GPBMessage field: @dynamic, resolved from the descriptor, so it is reachable by KVC
+        // even though no selector for it exists in a class dump (AGENTS.md §7 trap 1 -- the same
+        // shape as playlistPanelVideoRenderer).
+        [(id)resp setValue:renderer forKey:@"singleColumnPlaylistPanelRenderer"];
+        id built = [cls playlistEngagementPanelSupportedRenderersWithWatchNextResponse:resp];
+        if (!built) {
+            // The field went in and the builder still said no, so a LATER gate turned us down --
+            // the MDX/queue-phase config checks that follow the bail. Worth a Warn: it is the
+            // difference between "we could not reach the builder" and "the builder refused us".
+            YTLLogW(YTLCatQueue, @"panel: builder still returned nil after installing "
+                                 @"singleColumnPlaylistPanelRenderer -- a later gate refused [%s]", why);
+            return;
+        }
+        [(id)panel setValue:built forKey:@"playlistEngagementPanelSupportedRenderers"];
+        YTLLogI(YTLCatQueue, @"panel: engagement panel installed (%@) [%s]",
+                NSStringFromClass([built class]), why);
+    } @catch (NSException *e) {
+        YTLLogE(YTLCatQueue, @"panel: install threw %@ -- %@", e.name, e.reason);
+    }
+}
+
 // Returns YES if the item reached the native queue. Never throws: every step is guarded, because
 // a spike that can crash the app is a spike nobody will leave switched on.
 static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
@@ -2629,6 +2700,10 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
 
         if ([panel respondsToSelector:@selector(refreshPlaylistCollectionViewController)])
             [(id<YTLNativeQueueChain>)panel refreshPlaylistCollectionViewController];
+        // Order matters: give the FAB its panel BEFORE showing the FAB. The bar is only an entry
+        // point, and an entry point that appears before its destination exists is precisely the
+        // dead affordance this file already warns about further down.
+        ytlNativeQueueInstallEngagementPanel("after insert");
         ytlNativeQueueRevealMiniBar();      // the queue is non-empty now: let it be seen
         // Say which of the three things nowPlayingIndex is: a usable index, YouTube's sentinel
         // (or otherwise past the end), or a question we could not ask. Printing a bare number
