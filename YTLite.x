@@ -2047,6 +2047,13 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 // (0x10150f664), and updateWithWatchNextResponse: reveals the bar with exactly that pair after
 // refreshing the panel -- so calling it after an insert is YouTube's own idiom, not a poke.
 - (void)showPlaylistMiniBarIfNeeded;
+// Re-registration. The container takes a SNAPSHOT: -[YTEngagementPanelContainerViewController
+// replaceContentsWithEngagementPanelRenderers:trackingParams:] (0x100576…) reads
+// playlistEngagementPanelSupportedRenderers off the responder chain ONCE, registers the list,
+// then calls removeEngagementPanelsNotPresentInRenderers:. Installing our panel after that has
+// happened changes an ivar nobody reads again. This is the method that makes it re-read
+// (0x10150cac8), and it touches only engagement panels -- no clearQueue on this path.
+- (void)refreshEngagementPanelRenderersWithWatchNextResponse:(id)response;
 // The engagement panel the FAB asks for by name. See re/QUEUE_PANEL_RE.md:
 // +playlistEngagementPanelSupportedRenderersWithWatchNextResponse: (0x1016cda18) returns nil
 // unless the response carries singleColumnPlaylistPanelRenderer, and
@@ -2579,7 +2586,32 @@ static void ytlNativeQueueInstallEngagementPanel(const char *why) {
             return;
         }
         [(id)panel setValue:built forKey:@"playlistEngagementPanelSupportedRenderers"];
-        YTLLogI(YTLCatQueue, @"panel: engagement panel installed (%@) [%s]",
+
+        // ...and MAKE SOMETHING READ IT. Storing the renderers is not registering them.
+        //
+        // The container snapshots: replaceContentsWithEngagementPanelRenderers:trackingParams:
+        // pulls playlistEngagementPanelSupportedRenderers off the responder chain once, registers
+        // what it got, and then removeEngagementPanelsNotPresentInRenderers: drops anything that
+        // was not in that list. That snapshot is taken during watch-page setup, long before the
+        // user queues anything -- so without this the ivar above is written and never read again,
+        // and the FAB keeps opening nothing while our log cheerfully says "installed".
+        //
+        // That is the same mistake as the mini bar, one layer down: owning the question and not
+        // the answer. Writing the value was never the goal; being registered is.
+        id wvc = gYTLWatchVC;
+        if (wvc && [wvc respondsToSelector:@selector(refreshEngagementPanelRenderersWithWatchNextResponse:)]) {
+            @try {
+                [(id<YTLNativeQueueChain>)wvc refreshEngagementPanelRenderersWithWatchNextResponse:resp];
+            } @catch (NSException *e) {
+                YTLLogE(YTLCatQueue, @"panel: re-register threw %@ -- %@", e.name, e.reason);
+            }
+        } else {
+            YTLLogW(YTLCatQueue, @"panel: installed the renderers but cannot re-register them "
+                                 @"(watchVC=%@) -- the container keeps its old snapshot and the "
+                                 @"FAB will still open nothing",
+                    wvc ? NSStringFromClass([wvc class]) : @"nil");
+        }
+        YTLLogI(YTLCatQueue, @"panel: engagement panel installed and re-registered (%@) [%s]",
                 NSStringFromClass([built class]), why);
     } @catch (NSException *e) {
         YTLLogE(YTLCatQueue, @"panel: install threw %@ -- %@", e.name, e.reason);
