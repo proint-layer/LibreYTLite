@@ -2288,6 +2288,23 @@ static id ytlBuildPanelVideoRenderer(NSString *videoID) {
     id thumb = ytlThumbnailDetails(videoID);
     if (thumb && [r respondsToSelector:@selector(setThumbnail:)]) [r setValue:thumb forKey:@"thumbnail"];
 
+    // ASK WHETHER THE WRITES LANDED. Do not assume them.
+    //
+    // Every blank-row dead end in this feature has had the same shape: a setter that quietly did
+    // nothing, and a renderer that drew an empty row rather than complaining. We have already
+    // spent two device round-trips on one of those. The has… companions are free and turn the
+    // next run into an answer whoever runs it: if title/thumbnail report NO here, the problem is
+    // the WRITE, and nothing downstream is worth looking at.
+    BOOL okTitle = ![r respondsToSelector:@selector(hasTitle)] || [[r valueForKey:@"hasTitle"] boolValue];
+    BOOL okThumb = ![r respondsToSelector:@selector(hasThumbnail)] || [[r valueForKey:@"hasThumbnail"] boolValue];
+    if (!okTitle || !okThumb)
+        YTLLogW(YTLCatQueue, @"row: %@ built but fields did not take (title=%d thumb=%d) -- the "
+                             @"row will draw blank; the setter is the problem, not the panel",
+                videoID, okTitle, okThumb);
+    else
+        YTLLogD(YTLCatQueue, @"row: %@ title='%@' byline='%@' thumb=yes", videoID,
+                gYTLMetaTitle[videoID] ?: videoID, gYTLMetaChannel[videoID] ?: @"-");
+
     // Kick the fetch if we are showing the placeholder. It re-installs the panel when it lands.
     if (!gYTLMetaTitle[videoID]) ytlQueueMetaFetch(videoID, nil);
     return r;
