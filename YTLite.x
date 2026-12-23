@@ -1557,6 +1557,15 @@ static BOOL ytlRotationLockActive(YTAppViewControllerImpl *appVC) {
 // that moves between YouTube releases; a documented endpoint that takes a videoID does not.
 static NSMutableDictionary<NSString *, NSString *> *gYTLMetaTitle;
 static NSMutableDictionary<NSString *, NSString *> *gYTLMetaChannel;
+// videoID -> the YTIPlaylistPanelVideoRenderer the panel is drawing for it.
+//
+// The rows are built at INSERT time, when oEmbed has not answered yet, so they go in showing the
+// videoID. Rebuilding the panel later reuses the very same renderer objects off the queue items,
+// so a rebuild alone changes nothing -- which is exactly the "some stay as video ID and not the
+// title" report. Hold them here and edit them in place when the title arrives.
+static NSMapTable<NSString *, id> *gYTLRowRenderers;
+static void ytlNativeQueueEnsurePanelVisible(void);
+static id ytlFormattedString(NSString *s);
 static void ytlNativeQueueInstallEngagementPanel(const char *why);   // defined below
 
 // Thumbnails need no fetch: the URL is derivable from the videoID. mqdefault is a clean 16:9
@@ -1583,8 +1592,19 @@ static void ytlQueueMetaFetch(NSString *videoID, void (^done)(void)) {
             gYTLMetaTitle[videoID] = title;
             if ([channel isKindOfClass:NSString.class] && channel.length) gYTLMetaChannel[videoID] = channel;
             YTLLogD(YTLCatQueue, @"meta: %@ -> %@", videoID, title);
-            // The panel was built before this arrived, so its rows are showing the videoID
-            // placeholder. Rebuild them now that there is something better to show.
+            // Edit the row that is already on screen. Re-running the panel build is not enough on
+            // its own: it reads the renderers back off the queue items, which are these same
+            // objects, so without this the row keeps its videoID forever.
+            id live = [gYTLRowRenderers objectForKey:videoID];
+            if (live) {
+                id ts = ytlFormattedString(title);
+                if (ts) [live setValue:ts forKey:@"title"];
+                if (gYTLMetaChannel[videoID]) {
+                    id bs = ytlFormattedString(gYTLMetaChannel[videoID]);
+                    if (bs) [live setValue:bs forKey:@"shortBylineText"];
+                }
+            }
+            ytlNativeQueueEnsurePanelVisible();
             ytlNativeQueueInstallEngagementPanel("metadata arrived");
             if (done) done();
         });
@@ -2115,6 +2135,7 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 - (void)queueController:(id)qc didInsertVideoCount:(NSUInteger)count atIndex:(NSUInteger)index;
 - (id)objectAtIndexedSubscript:(NSUInteger)idx;
 - (id)videoRenderer;
+- (NSString *)videoId;      // YTIPlaylistPanelVideoRenderer's own spelling (lower d)
 - (id)watchNextResponse;
 - (id)playlistEngagementPanelSupportedRenderers;
 - (id)playlistPanelUpdateDelegate;
@@ -2305,6 +2326,10 @@ static id ytlBuildPanelVideoRenderer(NSString *videoID) {
         YTLLogD(YTLCatQueue, @"row: %@ title='%@' byline='%@' thumb=yes", videoID,
                 gYTLMetaTitle[videoID] ?: videoID, gYTLMetaChannel[videoID] ?: @"-");
 
+    if (!gYTLRowRenderers)
+        gYTLRowRenderers = [NSMapTable strongToWeakObjectsMapTable];   // weak: the queue owns them
+    [gYTLRowRenderers setObject:r forKey:videoID];
+
     // Kick the fetch if we are showing the placeholder. It re-installs the panel when it lands.
     if (!gYTLMetaTitle[videoID]) ytlQueueMetaFetch(videoID, nil);
     return r;
@@ -2345,35 +2370,62 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
     // contentsArray of wrappers, each holding the same YTIPlaylistPanelVideoRenderer the
     // queue items already carry. Read those back off the live queue rather than keeping a
     // parallel copy -- one source of truth, and it stays right if YouTube mutates the queue.
-    if (!shows && panel && [panel respondsToSelector:@selector(setPlaylistPanelRenderer:)]) {
+    // REBUILD EVERY TIME, not only when there is no renderer yet.
+    //
+    // This used to bail on `if (!existing)`, so the very first build froze the list forever. Three
+    // symptoms from one guard, all reported from the device at once: rows that kept their videoID
+    // after the title arrived, a highlighted row that was neither playing nor ever queued (it was
+    // a leftover from an earlier watch), and tapping a row playing the video without the list
+    // changing. None of those are three bugs; they are one stale object.
+    //
+    // Rebuilding is cheap -- a handful of wrappers around renderers the queue already owns -- and
+    // idempotent, so the right rule is simply "whenever the queue has something, say what it is".
+    if (panel && [panel respondsToSelector:@selector(setPlaylistPanelRenderer:)]) {
         id<YTLNativeQueueChain> p = (id<YTLNativeQueueChain>)panel;
-        id existing = [p respondsToSelector:@selector(playlistPanelRenderer)] ? [p playlistPanelRenderer] : nil;
-        if (!existing) {
-            id pr = [[%c(YTIPlaylistPanelRenderer) alloc] init];
-            NSMutableArray *contents = [NSMutableArray array];
-            for (NSUInteger i = 0; i < after; i++) {
-                id qItem = [items respondsToSelector:@selector(objectAtIndexedSubscript:)]
-                         ? [items objectAtIndexedSubscript:i] : nil;
-                id vr = [qItem respondsToSelector:@selector(videoRenderer)]
-                      ? [(id<YTLNativeQueueChain>)qItem videoRenderer] : nil;
-                if (!vr) continue;
-                id wrap = [[%c(YTIPlaylistPanelRenderer_PlaylistPanelVideoSupportedRenderers) alloc] init];
-                [wrap setValue:vr forKey:@"playlistPanelVideoRenderer"];
-                [contents addObject:wrap];
-            }
-            if (contents.count) {
-                [pr setValue:LOC(@"ViewQueue") forKey:@"title"];
-                [pr setValue:contents forKey:@"contentsArray"];
-                [p setPlaylistPanelRenderer:pr];
-                BOOL nowShows = [p shouldShowPlaylist];
-                YTLLogW(YTLCatQueue, @"native-queue: built a panel renderer with %lu row(s) "
-                                     @"-> shouldShowPlaylist %d -> %d",
-                        (unsigned long)contents.count, shows, nowShows);
-                shows = nowShows;
-            } else {
-                YTLLogW(YTLCatQueue, @"native-queue: no video renderers readable off the queue");
-            }
+        id pr = [[%c(YTIPlaylistPanelRenderer) alloc] init];
+        NSMutableArray *contents = [NSMutableArray array];
+        NSUInteger playingAt = NSUIntegerMax;
+        for (NSUInteger i = 0; i < after; i++) {
+            id qItem = [items respondsToSelector:@selector(objectAtIndexedSubscript:)]
+                     ? [items objectAtIndexedSubscript:i] : nil;
+            id vr = [qItem respondsToSelector:@selector(videoRenderer)]
+                  ? [(id<YTLNativeQueueChain>)qItem videoRenderer] : nil;
+            if (!vr) continue;
+            // Note which row is the one actually on screen, so the highlight can be told the
+            // truth below instead of keeping whatever index it had from a previous watch.
+            if (gYTLLastActiveVID.length && [vr respondsToSelector:@selector(videoId)]
+                && [[(id<YTLNativeQueueChain>)vr videoId] isEqualToString:gYTLLastActiveVID])
+                playingAt = contents.count;
+            id wrap = [[%c(YTIPlaylistPanelRenderer_PlaylistPanelVideoSupportedRenderers) alloc] init];
+            [wrap setValue:vr forKey:@"playlistPanelVideoRenderer"];
+            [contents addObject:wrap];
         }
+        if (contents.count) {
+            [pr setValue:LOC(@"ViewQueue") forKey:@"title"];
+            [pr setValue:contents forKey:@"contentsArray"];
+            [p setPlaylistPanelRenderer:pr];
+            BOOL nowShows = [p shouldShowPlaylist];
+            // Point the highlight at whatever is really playing. setNowPlayingIndex: is
+            // bounds-checked and bookkeeping-only (0x1016e08e8), so a wrong guess is a no-op
+            // rather than a jump in playback.
+            id<YTLNativeQueueChain> qc = gYTLQueueController;
+            if (playingAt != NSUIntegerMax && qc
+                && [qc respondsToSelector:@selector(setNowPlayingIndex:)])
+                [qc setNowPlayingIndex:playingAt];
+            YTLLogD(YTLCatQueue, @"native-queue: panel renderer rebuilt, %lu row(s), playing at %@"
+                                 @" -> shouldShowPlaylist %d -> %d",
+                    (unsigned long)contents.count,
+                    playingAt == NSUIntegerMax ? @"unknown" : @(playingAt), shows, nowShows);
+            shows = nowShows;
+        } else {
+            YTLLogW(YTLCatQueue, @"native-queue: no video renderers readable off the queue");
+        }
+        // Register from here too, not only after an insert. Playing a queued video from our own
+        // sheet starts a FRESH watch: the queue survives, the panel is rebuilt above, but no
+        // insert happens -- so the install that used to live only on the insert path never ran
+        // and the FAB had nothing to open. That is the reported "selected the first video from
+        // view queue -> hit the fab -> fab disappeared".
+        ytlNativeQueueInstallEngagementPanel("panel refreshed");
     }
 
     // (The delegate probe that used to sit here is gone: the question it asked is answered.
@@ -3440,8 +3492,17 @@ static void ytlLatchPanel(id panel) {
 // latch would hand us a controller whose panel is still nil.
 - (void)updateWithWatchNextResponse:(id)response { YTLFIRE("YTWatchViewController", "updateWithWatchNextResponse:");
     %orig;
+    BOOL first = (gYTLWatchVC == nil);
     gYTLWatchVC = self;
     YTLLogD(YTLCatQueue, @"minibar: watch controller latched (%@)", NSStringFromClass([self class]));
+    // A fresh watch latches us here, which can be AFTER the queue flush has already rebuilt the
+    // panel -- and the install needs this controller to re-register with the engagement-panel
+    // container. Without this, the install that ran during the flush logged "cannot re-register
+    // (watchVC=nil)" and the FAB opened nothing.
+    if (first || ytlBool(@"nativeQueue")) {
+        ytlNativeQueueEnsurePanelVisible();
+        ytlNativeQueueRevealMiniBar();
+    }
 }
 - (unsigned long long)allowedFullScreenOrientations { YTLFIRE("YTWatchViewController", "allowedFullScreenOrientations"); return ytlBool(@"portraitFullscreen") ? UIInterfaceOrientationMaskAllButUpsideDown : %orig; }
 %end

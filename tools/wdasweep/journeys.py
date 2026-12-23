@@ -218,6 +218,84 @@ def j_queue(s):
     step(s, "dwell", sleep_(8))
     step(s, "shot", lambda: (s.shot("queue_after_next_playing"), True)[1])
 
+def j_panel(s):
+    """NATIVE PANEL -- the FAB and the playlist it opens.
+
+    Written from a device report that listed six symptoms at once, because the manual route to
+    them is long and nobody will re-walk it by hand every build. It follows that exact sequence:
+
+      queue with nothing playing -> play one from our sheet -> FAB -> queue again while playing
+      -> FAB -> open the panel -> tap a row
+
+    The two orderings matter and are why this is one journey rather than two. Queueing with a
+    player up and queueing from a cold feed reach the panel install through different paths
+    (insert vs flush-on-latch), and only the second one was broken.
+
+    Judge it by the log, not by step results: every step here can "succeed" while the panel is
+    empty. The lines that matter are `panel: engagement panel installed and re-registered`,
+    `row: <id> title=…`, and `native-queue: panel renderer rebuilt … playing at N`.
+    """
+    step(s, "reset to Home", lambda: reset(s))
+    step(s, "settle", sleep_(3))
+
+    # --- cold queue: nothing playing ----------------------------------------------------
+    for n in range(2):
+        step(s, "long-press cell %d (cold)" % (n + 1),
+             lambda: (lambda r: (s.hold(int(r["x"] + r["width"] * 0.5),
+                                        int(r["y"] + r["height"] * 0.35), 1.0), "held")[1]
+                      if r else False)(safe_cell_rect(s)))
+        step(s, "dwell for sheet", sleep_(3))
+        step(s, "tap Play next", lambda: tap_pred(s, "label CONTAINS[c] 'play next'", 6))
+        step(s, "dwell", sleep_(2))
+        step(s, "dismiss leftovers", lambda: s.swipe(200, 700, 200, 870, 0.3) is not None)
+        step(s, "scroll on", lambda: s.swipe(200, 620, 200, 320, 0.3) is not None)
+        step(s, "dwell", sleep_(2))
+
+    # --- play one FROM OUR SHEET: the path where the FAB used to die ---------------------
+    # The sheet was dismissed by the loop above, so raise it again before looking for the row.
+    # First version tapped straight at "view queue" with no sheet on screen, got False, and then
+    # "play the first queued video" tapped a feed cell instead -- a step reporting True while
+    # doing something entirely different, which is the worst kind of green.
+    step(s, "raise the sheet again",
+         lambda: (lambda r: (s.hold(int(r["x"] + r["width"] * 0.5),
+                                    int(r["y"] + r["height"] * 0.35), 1.0), "held")[1]
+                  if r else False)(safe_cell_rect(s)))
+    step(s, "dwell for sheet", sleep_(3))
+    step(s, "open the queue sheet", lambda: tap_pred(s, "label CONTAINS[c] 'view queue'", 6))
+    step(s, "dwell", sleep_(3))
+    step(s, "shot", lambda: (s.shot("panel_queue_sheet"), True)[1])
+    # First row of our sheet; it sits below the grabber and title.
+    step(s, "play the first queued video", lambda: s.tap(200, 260) is not None)
+    step(s, "let the watch page settle", sleep_(10))
+    step(s, "shot", lambda: (s.shot("panel_after_sheet_play"), True)[1])
+    step(s, "FAB present after sheet-play?",
+         lambda: tap_pred(s, "label CONTAINS[c] 'show playlist videos'", 6))
+    step(s, "dwell", sleep_(4))
+    step(s, "shot", lambda: (s.shot("panel_fab_after_sheet_play"), True)[1])
+    step(s, "close panel if open", lambda: tap_pred(s, "label CONTAINS[c] 'close'", 4) or True)
+    step(s, "dwell", sleep_(2))
+
+    # --- queue again WHILE playing, then open the panel ----------------------------------
+    step(s, "scroll to related", lambda: s.swipe(200, 700, 200, 380, 0.35) is not None)
+    step(s, "dwell", sleep_(3))
+    step(s, "long-press a related cell (hot)",
+         lambda: (lambda r: (s.hold(int(r["x"] + r["width"] * 0.5),
+                                    int(r["y"] + r["height"] * 0.35), 1.0), "held")[1]
+                  if r else False)(safe_cell_rect(s)))
+    step(s, "dwell for sheet", sleep_(3))
+    step(s, "tap Play next", lambda: tap_pred(s, "label CONTAINS[c] 'play next'", 6))
+    step(s, "dwell", sleep_(4))
+    step(s, "back to the player", lambda: s.swipe(200, 380, 200, 760, 0.35) is not None)
+    step(s, "dwell", sleep_(3))
+    step(s, "tap the FAB", lambda: tap_pred(s, "label CONTAINS[c] 'show playlist videos'", 8))
+    # oEmbed has to come back before a row can stop showing its videoID, so give it room.
+    step(s, "let titles arrive", sleep_(8))
+    step(s, "shot", lambda: (s.shot("panel_open"), True)[1])
+    # Tapping a row should play it AND move the highlight. The log line says whether it did.
+    step(s, "tap the second row", lambda: s.tap(200, 430) is not None)
+    step(s, "dwell", sleep_(9))
+    step(s, "shot", lambda: (s.shot("panel_after_row_tap"), True)[1])
+
 def j_settings(s):
     """SETTINGS UI -- noHints, plus the five Settings.x KVC sites that were unguarded
     (_orderedCategories, _touchFeedbackController, _switch, _settingsViewControllerDelegate).
@@ -241,4 +319,5 @@ JOURNEYS = {
     "feed": j_feed, "watch": j_watch, "fullscreen": j_fullscreen, "pip": j_pip,
     "menu": j_menu, "share": j_share, "shorts": j_shorts, "settings": j_settings,
     "queue": j_queue,
+    "panel": j_panel,
 }
