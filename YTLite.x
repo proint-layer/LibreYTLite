@@ -2055,6 +2055,12 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 // controller). Those two facts are the whole feature.
 - (id)playlistEngagementPanelSupportedRenderers;
 - (id)singleColumnPlaylistPanelRenderer;
+// GPB generates BOTH of these as @dynamic, resolved from the field descriptor on first message
+// send. The app's own code only ever READS the field (server data fills it), so no setter call
+// site appears anywhere in the binary -- which is §7's rule again: a missing call site is not a
+// missing method.
+- (void)setSingleColumnPlaylistPanelRenderer:(id)renderer;
+- (BOOL)hasSingleColumnPlaylistPanelRenderer;
 - (void)updateWithWatchNextResponse:(id)response;
 - (id)queueItemsController;
 // YTQueueControllerObserver -- the callbacks YouTube itself sends when a queue changes.
@@ -2506,10 +2512,40 @@ static void ytlNativeQueueInstallEngagementPanel(const char *why) {
                     resp != nil, renderer != nil, why);
             return;
         }
-        // GPBMessage field: @dynamic, resolved from the descriptor, so it is reachable by KVC
-        // even though no selector for it exists in a class dump (AGENTS.md §7 trap 1 -- the same
-        // shape as playlistPanelVideoRenderer).
-        [(id)resp setValue:renderer forKey:@"singleColumnPlaylistPanelRenderer"];
+        // SET IT BY MESSAGE SEND, NOT KVC.
+        //
+        // The first version used setValue:forKey: and threw NSUnknownKeyException on device:
+        //   [<YTIWatchNextResponse> setValue:forUndefinedKey:]: this class is not key value
+        //   coding-compliant for the key singleColumnPlaylistPanelRenderer
+        // ...on a field that is perfectly settable. GPB fields are @dynamic and only come into
+        // existence when +resolveInstanceMethod: is asked for them. KVC's setter lookup does not
+        // trigger the resolver, so KVC sees nothing; an ordinary message send does, so it works.
+        //
+        // That also explains why AGENTS.md §7 records KVC working for playlistPanelVideoRenderer:
+        // it does -- once something else has already resolved that accessor. Which means KVC on a
+        // GPB field is order-dependent, i.e. it works until it doesn't. Message send always.
+        if (![resp respondsToSelector:@selector(setSingleColumnPlaylistPanelRenderer:)]) {
+            // respondsToSelector: does not run the resolver either, so this is advisory, not
+            // decisive -- try the send regardless and let the readback below be the judge.
+            YTLLogD(YTLCatQueue, @"panel: %@ does not advertise the setter; sending anyway",
+                    NSStringFromClass([resp class]));
+        }
+        @try {
+            [(id<YTLNativeQueueChain>)resp setSingleColumnPlaylistPanelRenderer:renderer];
+        } @catch (NSException *e) {
+            YTLLogE(YTLCatQueue, @"panel: setSingleColumnPlaylistPanelRenderer: threw %@ -- %@; "
+                                 @"the field name moved or the class is not the response",
+                    e.name, e.reason);
+            return;
+        }
+        // ASK, do not assume. A setter that silently no-ops would otherwise look identical to a
+        // config gate refusing us two lines further down, and those need opposite fixes.
+        if ([resp respondsToSelector:@selector(hasSingleColumnPlaylistPanelRenderer)]
+            && ![(id<YTLNativeQueueChain>)resp hasSingleColumnPlaylistPanelRenderer]) {
+            YTLLogW(YTLCatQueue, @"panel: set the renderer but has… still says NO -- the write "
+                                 @"did not take [%s]", why);
+            return;
+        }
         id built = [cls playlistEngagementPanelSupportedRenderersWithWatchNextResponse:resp];
         if (!built) {
             // The field went in and the builder still said no, so a LATER gate turned us down --

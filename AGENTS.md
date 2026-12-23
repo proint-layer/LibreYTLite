@@ -146,6 +146,18 @@ Identifiers change across YouTube releases, so re-derive them from the actual bi
      runtime. `YTIPlaylistPanelRenderer_PlaylistPanelVideoSupportedRenderers` has one method
      (`+descriptor`) and zero ivars, yet `setValue:forKey:@"playlistPanelVideoRenderer"` is
      correct — the field name is in the binary as a descriptor string, not as a selector.
+     **But reach them by MESSAGE SEND, not KVC.** A `@dynamic` field only exists once
+     `+resolveInstanceMethod:` has been asked for it, and neither KVC's setter lookup nor
+     `respondsToSelector:` triggers the resolver — an ordinary message send does. So KVC on a GPB
+     field works only when something else happened to resolve that accessor first, which makes it
+     *order-dependent*: it works until it doesn't. Setting
+     `singleColumnPlaylistPanelRenderer` on `YTIWatchNextResponse` by `setValue:forKey:` threw
+     `NSUnknownKeyException` on a field that `-setSingleColumnPlaylistPanelRenderer:` sets fine.
+     Declare the accessor in a protocol and send it. Then **read the field back** (`has…`) rather
+     than assuming the write landed — a silent no-op otherwise looks exactly like a gate refusing
+     you further downstream, and those need opposite fixes.
+     Also note the app may only ever *read* a field it can perfectly well set: no setter call site
+     appears anywhere in the binary for this one, because the server fills it.
   2. **Server-delivered EML identifiers** (`id.ui.backstage.post`, …) arrive in the response
      payload and are assembled into node descriptions at runtime. *All four* fragments of
      `ytlDescIsPost` are absent from the 21.36.6 binary while the matcher works on device.
