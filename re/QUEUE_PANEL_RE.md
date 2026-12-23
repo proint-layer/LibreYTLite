@@ -518,3 +518,88 @@ An ordinary single video's watch-next response carries no playlist panel, so our
 survives the transition. A real server playlist (Watch Later, a playlist page) carries
 one and legitimately replaces the queue — which is also the path behind the
 `updatePlaylistPanelContents:` crash, see the entry above.
+
+---
+
+## Why the FAB appears and tapping it does nothing (2026-12-23)
+
+*Reported: "tapping the fab just makes the fab disappear". Traced end to end in the 21.36.6
+decompile. This is the same failure the note in YTLite.x already warned about — "the gate only
+decides whether to OFFER the panel" — now with the full chain behind it.*
+
+### The FAB does not draw a list. It asks for a panel by name.
+
+```
+-[YTPlaylistMiniBarViewController playlistMiniBarViewDidTapExpand:]   0x1015fd414
+    endpoint = YTIShowEngagementPanelEndpoint
+    endpoint.panelIdentifier = "engagement-panel-playlist"
+    cmd = YTICommand{ extension: endpoint, pageType: 0x1b1d3 }
+    [YTAccountScopedCommandResponderEvent …command:cmd firstResponder:self] send
+```
+
+That is the whole method. If no engagement panel is registered under that identifier, the command
+resolves to nothing, no panel is presented, and the bar hides itself. Hence: tap → FAB vanishes,
+no list.
+
+The BAR itself is populated straight off `_playlistPanelController`
+(`showPlaylistMiniBar`, 0x101508944: `nextVideoTitle`, `isEndOfPlaylist`,
+`playlistTitleAndCurrentIndex`, `currentIndexText`, `playlistEntrypointIcon`,
+`isInfinitePlaylist`, `currentVideoRenderer`, `playlistMiniBarClickTrackingParams`) — which is
+exactly why the bar can look right while the panel does not exist at all.
+
+### What actually builds the list
+
+```
+-[YTPlaylistPanelController playlistPanelCollectionViewControllerWithParentResponder:]  0x1016ce870
+    if (_cachedParentResponder(0x10) != responder) {
+        0x10 = responder
+        vc = [[YTPlaylistPanelCollectionViewController alloc]
+                 initWithService:… parentResponder:responder format:0
+                          layout:[UICollectionViewFlowLayout new]]
+        0x18 = vc
+        [vc setControlsDelegate:self]
+        [vc setPlaylistPanelSectionControllerDelegate:self]
+        [ivar(0x58) setCollectionViewController:vc]
+    }
+    return 0x18
+```
+
+A lazy constructor, and **the only writer of ivar 0x18**. Until something calls it, 0x18 is nil —
+so every list operation in `refreshPlaylistCollectionViewController` (0x1016ce960:
+`updateEngagementPanelHeaderWithSubtitle:`, `setHeaderHidden:`, …) is a message to nil and
+silently does nothing. We have been calling that refresh after every insert; it has never had a
+collection view controller to refresh.
+
+### The two conditions the content factory requires
+
+`YTMainAppEngagementPanelContentViewControllerFactory` (…:110-123) reaches the constructor only
+when BOTH hold:
+
+1. the panel's content renderer `isKindOfClass:` **`YTIPlaylistPanelRenderer`** — we already build
+   one of these (`ytlBuildPanelVideoRenderer` feeds `fullPlaylistPanelRenderer`); and
+2. `sectionListRenderer.panelIdentifier` `isEqualToString:` **`"engagement-panel-playlist"`**.
+
+Then:
+
+```
+provider = [YTResponderProvider providerForProtocol:@protocol(YTPlaylistEngagementPanelContentProvider)
+                                     firstResponder:responder optional:YES]
+return [provider playlistPanelCollectionViewControllerWithParentResponder:responder]
+```
+
+`YTWatchController` implements that provider method (0x101305764) by forwarding to its
+`_playlistPanelController` (ivar 0x1c8) — so the responder-chain half is already satisfied on a
+normal watch page.
+
+### So the missing piece is precisely one object
+
+An engagement-panel section-list renderer carrying `panelIdentifier = "engagement-panel-playlist"`
+whose content is our `YTIPlaylistPanelRenderer`, registered among the watch page's engagement
+panels. `YTIEngagementPanelSupportedRenderers
++playlistEngagementPanelSupportedRenderersWithWatchNextResponse:` (already forward-declared in
+YTLite.h) is YouTube's own builder for it, and `_playlistEngagementPanelSupportedRenderers` on
+the watch controller is where it lands.
+
+**Do not just flip the gate again.** An earlier session set that ivar and got a FAB that did
+nothing, for exactly the reason above: the gate was answered, the content was not. The content —
+conditions 1 and 2 — is the work.
