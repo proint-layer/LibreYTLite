@@ -296,6 +296,111 @@ def j_panel(s):
     step(s, "dwell", sleep_(9))
     step(s, "shot", lambda: (s.shot("panel_after_row_tap"), True)[1])
 
+def _press_cell(s, label):
+    """Long-press whichever feed/related cell is safely on screen."""
+    def go():
+        r = safe_cell_rect(s)
+        if not r: return False
+        s.hold(int(r["x"] + r["width"] * 0.5), int(r["y"] + r["height"] * 0.35), 1.0)
+        return "held"
+    step(s, label, go)
+    step(s, "dwell for sheet", sleep_(3))
+
+
+def j_queuecov(s):
+    """QUEUE PATH COVERAGE -- drive every branch the queue can take, on purpose.
+
+    The point is not to look at the screen. It is to make tools/qpathcov.py able to say which of
+    the ~24 queue branches were never taken, because every bug in this feature so far lived on a
+    path nobody had walked: the flush-on-latch ordering, the frozen panel renderer, the
+    stale-cache race, the feed auto-preview seed. A journey that only does the happy path
+    re-tests the three branches that already worked.
+
+    Run it against a MODE=flag build under the `user` profile:
+        OUT=/tmp/cov ONLY="user:queuecov" LOGLEVEL=4 python3 tools/wdadrive.py run
+        python3 tools/qpathcov.py /tmp/cov/ytllog_nav.log
+
+    Each phase below names the markers it is meant to produce, so a missing one points at the
+    phase that failed rather than at the feature. Judge this journey by qpathcov's output, NOT by
+    its step results -- a step can report True having tapped the wrong thing, which has already
+    happened here once.
+    """
+    # --- A. cold queue: nothing playing, no panel ------------------------------------
+    #     expects: append.hold-pending, append.play-next-fallback-append
+    step(s, "A: reset to Home", lambda: reset(s))
+    step(s, "A: settle", sleep_(3))
+    _press_cell(s, "A: long-press a cold cell")
+    step(s, "A: Play next (cold)", lambda: tap_pred(s, "label CONTAINS[c] 'play next'", 6))
+    step(s, "A: dwell", sleep_(2))
+    step(s, "A: dismiss", lambda: s.swipe(200, 700, 200, 870, 0.3) is not None)
+
+    # --- B. queue while the FEED's inline preview is playing --------------------------
+    #     expects: append.seed-skipped-preview
+    #     The preview starts itself once a cell has been on screen a few seconds, so the dwell
+    #     here is load-bearing rather than politeness.
+    step(s, "B: scroll to let a preview start", lambda: s.swipe(200, 620, 200, 320, 0.3) is not None)
+    step(s, "B: let the preview autoplay", sleep_(8))
+    _press_cell(s, "B: long-press during preview")
+    step(s, "B: Play next (during preview)", lambda: tap_pred(s, "label CONTAINS[c] 'play next'", 6))
+    step(s, "B: dwell", sleep_(2))
+    step(s, "B: dismiss", lambda: s.swipe(200, 700, 200, 870, 0.3) is not None)
+
+    # --- C. play a held video from our sheet: the flush path --------------------------
+    #     expects: flush.replayed, panel.renderer-rebuilt, panel.pushed, install.ok
+    _press_cell(s, "C: long-press for the sheet")
+    step(s, "C: open View queue", lambda: tap_pred(s, "label CONTAINS[c] 'view queue'", 6))
+    step(s, "C: dwell", sleep_(3))
+    step(s, "C: shot", lambda: (s.shot("cov_queue_sheet"), True)[1])
+    step(s, "C: play the first row", lambda: s.tap(200, 260) is not None)
+    step(s, "C: let the watch page settle", sleep_(12))
+    step(s, "C: shot", lambda: (s.shot("cov_after_flush_play"), True)[1])
+
+    # --- D. queue while a real video is playing ---------------------------------------
+    #     expects: append.seed-attempt, append.play-next-placed,
+    #              append.via-queue-controller, append.accepted, meta.row-updated-in-place
+    step(s, "D: scroll to related", lambda: s.swipe(200, 700, 200, 380, 0.35) is not None)
+    step(s, "D: dwell", sleep_(3))
+    _press_cell(s, "D: long-press a related cell")
+    step(s, "D: Play next (hot)", lambda: tap_pred(s, "label CONTAINS[c] 'play next'", 6))
+    step(s, "D: let oEmbed answer", sleep_(8))
+
+    # --- E. open the panel and move the highlight -------------------------------------
+    #     expects: panel.nowplaying-index-set, and panel.nowplaying-unmatched on some rebuild
+    step(s, "E: back to the player", lambda: s.swipe(200, 380, 200, 760, 0.35) is not None)
+    step(s, "E: dwell", sleep_(3))
+    step(s, "E: tap the FAB", lambda: tap_pred(s, "label CONTAINS[c] 'show playlist videos'", 8))
+    step(s, "E: dwell", sleep_(5))
+    step(s, "E: shot", lambda: (s.shot("cov_panel_open"), True)[1])
+    step(s, "E: tap a row", lambda: s.tap(200, 430) is not None)
+    step(s, "E: dwell", sleep_(10))
+    step(s, "E: shot", lambda: (s.shot("cov_after_row_tap"), True)[1])
+
+    # --- F. the next paddle with a non-empty queue ------------------------------------
+    #     expects: paddle.played-queued, or paddle.stood-down (a DEFENSIVE hit, and a finding)
+    step(s, "F: reveal paddles", lambda: s.tap(200, 180) is not None)
+    step(s, "F: dwell", sleep_(3))
+    step(s, "F: press NEXT",
+         lambda: tap_pred(s, "label CONTAINS[c] 'next video' OR label CONTAINS[c] 'next item' OR name CONTAINS[c] 'next'", 6))
+    step(s, "F: dwell", sleep_(9))
+    step(s, "F: shot", lambda: (s.shot("cov_after_next"), True)[1])
+
+    # --- G. empty the queue, then press next ------------------------------------------
+    #     expects: paddle.queue-empty
+    step(s, "G: back Home", lambda: reset(s))
+    _press_cell(s, "G: long-press for the sheet")
+    step(s, "G: open View queue", lambda: tap_pred(s, "label CONTAINS[c] 'view queue'", 6))
+    step(s, "G: dwell", sleep_(3))
+    step(s, "G: clear the queue", lambda: tap_pred(s, "label CONTAINS[c] 'clear'", 5))
+    step(s, "G: dwell", sleep_(3))
+    step(s, "G: open a video", lambda: open_video())
+    step(s, "G: dwell", sleep_(10))
+    step(s, "G: reveal paddles", lambda: s.tap(200, 180) is not None)
+    step(s, "G: dwell", sleep_(3))
+    step(s, "G: press NEXT on an empty queue",
+         lambda: tap_pred(s, "label CONTAINS[c] 'next video' OR label CONTAINS[c] 'next item' OR name CONTAINS[c] 'next'", 6))
+    step(s, "G: dwell", sleep_(6))
+
+
 def j_settings(s):
     """SETTINGS UI -- noHints, plus the five Settings.x KVC sites that were unguarded
     (_orderedCategories, _touchFeedbackController, _switch, _settingsViewControllerDelegate).
@@ -320,4 +425,5 @@ JOURNEYS = {
     "menu": j_menu, "share": j_share, "shorts": j_shorts, "settings": j_settings,
     "queue": j_queue,
     "panel": j_panel,
+    "queuecov": j_queuecov,
 }

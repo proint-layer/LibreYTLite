@@ -38,7 +38,7 @@ PROFILES = {
 
 PLAN = [
     # Bug-reproduction first and under the user's own settings -- see the "user" profile.
-    ("user",  ["panel"]),
+    ("user",  ["panel", "queuecov"]),
     ("nav",   ["feed", "watch", "fullscreen", "pip", "menu", "share", "shorts", "settings"]),
     ("allon", ["feed", "watch", "pip"]),
 ]

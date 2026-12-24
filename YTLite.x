@@ -1563,6 +1563,25 @@ static NSMutableDictionary<NSString *, NSString *> *gYTLMetaChannel;
 // videoID. Rebuilding the panel later reuses the very same renderer objects off the queue items,
 // so a rebuild alone changes nothing -- which is exactly the "some stay as video ID and not the
 // title" report. Hold them here and edit them in place when the title arrives.
+// PATH COVERAGE for the queue subsystem.
+//
+// The queue has roughly two dozen branch outcomes and a hand-walk reaches maybe six of them, so
+// "it worked when I tried it" has repeatedly meant "the three paths I happened to take worked".
+// Every bug in this feature so far lived on a path nobody had exercised: the flush-on-latch
+// ordering, the frozen panel renderer, the stale-cache race, the feed auto-preview seed.
+//
+// Each marker fires ONCE per launch and prints a stable token, so a log can be diffed against the
+// known set and the answer is "these N paths were never taken" rather than a guess. Debug level,
+// so it costs nothing in release -- coverage runs use a debug-floor build, same as FLAGREAD.
+//
+// Keep the names in tools/qpathcov.py in step with these. A marker with no entry there is
+// reported as unknown rather than silently ignored, which is the failure mode that makes
+// coverage tools lie.
+#define YTLQPATH(name) do { \
+    static BOOL _ytlqpath_seen; \
+    if (!_ytlqpath_seen) { _ytlqpath_seen = YES; YTLLogD(YTLCatQueue, @"QPATH %s", name); } \
+} while (0)
+
 static NSMapTable<NSString *, id> *gYTLRowRenderers;
 static void ytlNativeQueueEnsurePanelVisible(void);
 static id ytlFormattedString(NSString *s);
@@ -1597,6 +1616,7 @@ static void ytlQueueMetaFetch(NSString *videoID, void (^done)(void)) {
             // objects, so without this the row keeps its videoID forever.
             id live = [gYTLRowRenderers objectForKey:videoID];
             if (live) {
+                YTLQPATH("meta.row-updated-in-place");
                 id ts = ytlFormattedString(title);
                 if (ts) [live setValue:ts forKey:@"title"];
                 if (gYTLMetaChannel[videoID]) {
@@ -2136,6 +2156,8 @@ static NSString *ytlVideoIDFromThumbnailURL(NSURL *url) {
 - (id)objectAtIndexedSubscript:(NSUInteger)idx;
 - (id)videoRenderer;
 - (NSString *)videoId;      // YTIPlaylistPanelVideoRenderer's own spelling (lower d)
+// YES while the FEED's inline auto-preview is what is playing, rather than a watch page.
+- (BOOL)isInlinePlaybackActive;
 - (id)watchNextResponse;
 - (id)playlistEngagementPanelSupportedRenderers;
 - (id)playlistPanelUpdateDelegate;
@@ -2413,6 +2435,7 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
             [contents addObject:wrap];
         }
         if (contents.count) {
+            YTLQPATH("panel.renderer-rebuilt");
             [pr setValue:LOC(@"ViewQueue") forKey:@"title"];
             [pr setValue:contents forKey:@"contentsArray"];
             [p setPlaylistPanelRenderer:pr];
@@ -2422,14 +2445,17 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
             // rather than a jump in playback.
             id<YTLNativeQueueChain> qc = gYTLQueueController;
             if (playingAt != NSUIntegerMax && qc
-                && [qc respondsToSelector:@selector(setNowPlayingIndex:)])
+                && [qc respondsToSelector:@selector(setNowPlayingIndex:)]) {
+                YTLQPATH("panel.nowplaying-index-set");
                 [qc setNowPlayingIndex:playingAt];
+            } else YTLQPATH("panel.nowplaying-unmatched");
             YTLLogD(YTLCatQueue, @"native-queue: panel renderer rebuilt, %lu row(s), playing at %@"
                                  @" -> shouldShowPlaylist %d -> %d",
                     (unsigned long)contents.count,
                     playingAt == NSUIntegerMax ? @"unknown" : @(playingAt), shows, nowShows);
             shows = nowShows;
         } else {
+            YTLQPATH("panel.no-renderers");
             YTLLogW(YTLCatQueue, @"native-queue: no video renderers readable off the queue");
         }
         // Register from here too, not only after an insert. Playing a queued video from our own
@@ -2493,6 +2519,7 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
             // back when a successful push was the question; now that the panel works it is just
             // the routine path, and leaving it at Warn drowns the real signals in a release
             // capture, which is the exact mistake §9 warns about.
+            YTLQPATH("panel.pushed");
             YTLLogD(YTLCatQueue, @"native-queue: PUSHED %lu row(s) to %@ -- shouldShow now %d",
                     (unsigned long)after, NSStringFromClass([upd class]), [p2 shouldShowPlaylist]);
         } @catch (NSException *e) {
@@ -2732,6 +2759,7 @@ static void ytlNativeQueueInstallEngagementPanel(const char *why) {
         if (broke || !node || ![node respondsToSelector:@selector(setPlaylist:)]) {
             // Name the link that broke. "could not set the renderer" sends the next person down
             // the whole chain by hand; naming the hop points straight at the rename.
+            YTLQPATH("install.path-broke");
             YTLLogW(YTLCatQueue, @"panel: watch-next path broke at %@ -- the nested route to "
                                  @"singleColumnPlaylistPanelRenderer moved [%s]",
                     broke ?: @"setPlaylist:", why);
@@ -2747,6 +2775,7 @@ static void ytlNativeQueueInstallEngagementPanel(const char *why) {
         // config gate refusing us two lines further down, and those need opposite fixes.
         if ([resp respondsToSelector:@selector(hasSingleColumnPlaylistPanelRenderer)]
             && ![(id<YTLNativeQueueChain>)resp hasSingleColumnPlaylistPanelRenderer]) {
+            YTLQPATH("install.write-did-not-take");
             YTLLogW(YTLCatQueue, @"panel: set the renderer but has… still says NO -- the write "
                                  @"did not take [%s]", why);
             return;
@@ -2756,6 +2785,7 @@ static void ytlNativeQueueInstallEngagementPanel(const char *why) {
             // The field went in and the builder still said no, so a LATER gate turned us down --
             // the MDX/queue-phase config checks that follow the bail. Worth a Warn: it is the
             // difference between "we could not reach the builder" and "the builder refused us".
+            YTLQPATH("install.builder-nil");
             YTLLogW(YTLCatQueue, @"panel: builder still returned nil after installing "
                                  @"singleColumnPlaylistPanelRenderer -- a later gate refused [%s]", why);
             return;
@@ -2781,11 +2811,13 @@ static void ytlNativeQueueInstallEngagementPanel(const char *why) {
                 YTLLogE(YTLCatQueue, @"panel: re-register threw %@ -- %@", e.name, e.reason);
             }
         } else {
+            YTLQPATH("install.no-watchvc");
             YTLLogW(YTLCatQueue, @"panel: installed the renderers but cannot re-register them "
                                  @"(watchVC=%@) -- the container keeps its old snapshot and the "
                                  @"FAB will still open nothing",
                     wvc ? NSStringFromClass([wvc class]) : @"nil");
         }
+        YTLQPATH("install.ok");
         YTLLogI(YTLCatQueue, @"panel: engagement panel installed and re-registered (%@) [%s]",
                 NSStringFromClass([built class]), why);
     } @catch (NSException *e) {
@@ -2804,12 +2836,14 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
             // No panel yet is the ordinary case (queued from the feed, nothing playing), so it
             // is Debug and the id is held for the flush. Any OTHER break is a real failure.
             if (!gYTLPanelController && [why hasPrefix:@"no playlist panel"]) {
+                YTLQPATH("append.hold-pending");
                 if (!gYTLNativeQueuePending) gYTLNativeQueuePending = [NSMutableArray array];
                 if (!ytlPendingContains(videoID))
                     [gYTLNativeQueuePending addObject:@{@"id": videoID, @"next": @(playNext)}];
                 YTLLogD(YTLCatQueue, @"native-queue: holding %@ until a panel exists (%lu pending)",
                         videoID, (unsigned long)gYTLNativeQueuePending.count);
             } else {
+                YTLQPATH("append.chain-broken");
                 YTLLogW(YTLCatQueue, @"native-queue: chain broken at -- %@", why);
             }
             return NO;
@@ -2835,9 +2869,29 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
         //
         // So put the playing video in at index 0 before ours goes in behind it. It costs one
         // extra item and makes the queue mean what YouTube thinks a queue means.
-        if (before == 0 && gYTLLastActiveVID.length && ![gYTLLastActiveVID isEqualToString:videoID]) {
+        // DO NOT SEED A FEED AUTO-PREVIEW.
+        //
+        // Scrolling the home feed autoplays a muted inline preview, and that fires
+        // -didActivateNewPlaybackWithContentVideo: exactly like a real watch does. So the preview
+        // became "the now-playing video", and the next queue insert seeded it at index 0 --
+        // putting a video in the list that the user never queued and never chose to watch. That
+        // is the reported "the list had a video that autoplayed in it".
+        //
+        // Gating the SEED rather than the tracking is deliberate: gYTLLastActiveVID is also what
+        // the highlight matches on, and the miniplayer may or may not count as inline here. Not
+        // seeding is the narrow fix; refusing to track would risk breaking queueing while a video
+        // plays in the miniplayer, which is a real thing people do.
+        BOOL previewing = gYTLPlayer && [gYTLPlayer respondsToSelector:@selector(isInlinePlaybackActive)]
+                        && [(id<YTLNativeQueueChain>)gYTLPlayer isInlinePlaybackActive];
+        if (previewing) {
+            YTLQPATH("append.seed-skipped-preview");
+            YTLLogD(YTLCatQueue, @"native-queue: not seeding %@ -- it is a feed auto-preview, "
+                                 @"not something being watched", gYTLLastActiveVID);
+        }
+        if (!previewing && before == 0 && gYTLLastActiveVID.length && ![gYTLLastActiveVID isEqualToString:videoID]) {
             id seedR = ytlBuildPanelVideoRenderer(gYTLLastActiveVID);
             id seed  = seedR ? [qi queueItemWithPlaylistPanelVideoRenderer:seedR] : nil;
+            YTLQPATH("append.seed-attempt");
             if (seed && [items appendQueueItem:seed]) {
                 before = [items count];
                 // ...and SAY SO. Seeding the array is only half of it: nowPlayingIndex is a
@@ -2900,12 +2954,14 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
         if (qc && [qc respondsToSelector:@selector(offsetForHeaderItem)]) hdr = [qc offsetForHeaderItem];
         if (playNext) {
             if (np < before) {
+                YTLQPATH("append.play-next-placed");
                 insertAt = MIN(np + hdr + 1, before);
             } else {
                 // Not a real index -- the sentinel, or a queue we never seeded. Appending is the
                 // honest fallback: it still queues, it just cannot promise to be next. Warn,
                 // because silently demoting "play next" to "play last" is exactly the kind of
                 // thing that gets reported as "the queue is broken" with no line to point at.
+                YTLQPATH("append.play-next-fallback-append");
                 YTLLogW(YTLCatQueue, @"native-queue: nowPlayingIndex=%lu is outside a queue of %lu"
                                      @" -- cannot place 'play next', appending instead",
                         (unsigned long)np, (unsigned long)before);
@@ -2915,6 +2971,7 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
             @try {
                 [qc insertQueueItems:@[item] atIndex:insertAt];
                 ok = viaController = YES;
+                YTLQPATH("append.via-queue-controller");
             } @catch (NSException *e) {
                 YTLLogW(YTLCatQueue, @"native-queue: insertQueueItems:atIndex: threw %@ -- %@; "
                                      @"falling back to the items controller", e.name, e.reason);
@@ -2931,6 +2988,7 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
         // The count is the only honest proof. A method that returns YES and leaves the queue the
         // same length has not queued anything.
         if (!ok || after <= before) {
+            YTLQPATH("append.refused");
             YTLLogW(YTLCatQueue, @"native-queue: %@ REFUSED %@ (ret=%d, count %lu -> %lu)",
                     NSStringFromClass([(id)items class]), videoID, ok,
                     (unsigned long)before, (unsigned long)after);
@@ -2970,6 +3028,7 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
         // point, and an entry point that appears before its destination exists is precisely the
         // dead affordance this file already warns about further down.
         ytlNativeQueueInstallEngagementPanel("after insert");
+        YTLQPATH("append.accepted");
         ytlNativeQueueRevealMiniBar();      // the queue is non-empty now: let it be seen
         // Say which of the three things nowPlayingIndex is: a usable index, YouTube's sentinel
         // (or otherwise past the end), or a question we could not ask. Printing a bare number
@@ -3180,6 +3239,7 @@ static void ytlNativeQueueFlush(NSString *trigger) {
     YTLLogD(YTLCatQueue, @"native-queue: flushing %lu held video(s) (%@)",
             (unsigned long)pending.count, trigger);
     // Replay each one with the verb it was queued with, not a blanket append.
+    YTLQPATH("flush.replayed");
     for (NSDictionary *e in pending)
         ytlNativeQueueAppend(e[@"id"], [e[@"next"] boolValue]);
 }
@@ -3417,7 +3477,7 @@ static void ytlLatchPanel(id panel) {
         NSString *vid = [[YTLQueueManager shared] dequeue];
         YTLLogI(YTLCatQueue, @"next paddle: playing queued %@ (%lu left)",
                 vid, (unsigned long)[YTLQueueManager shared].count);
-        if (vid.length) { gYTLQueueEngaged = YES; ytlPlayVideoID(vid, gYTLPlayer); return; }
+        if (vid.length) { YTLQPATH("paddle.played-queued"); gYTLQueueEngaged = YES; ytlPlayVideoID(vid, gYTLPlayer); return; }
     }
     // Warn, and only on an actual press: the user queued something and asked for the next one,
     // and we are about to play YouTube's pick instead. That is the feature failing to do what it
@@ -3425,11 +3485,15 @@ static void ytlLatchPanel(id panel) {
     // sometimes doesn't work" is answerable from the build the reporter already has.
     NSUInteger pending = [YTLQueueManager shared].count;
     if (pending)
+    {
+        YTLQPATH("paddle.stood-down");
         YTLLogW(YTLCatQueue, @"next paddle: %lu queued but the paddles are stood down (%@) "
                              @"-- playing YouTube's next instead",
                 (unsigned long)pending, ytlQueuePaddleStandDownReason());
-    else
+    } else {
+        YTLQPATH("paddle.queue-empty");
         YTLLogD(YTLCatQueue, @"next paddle: queue empty, native navigation");
+    }
     %orig;
 }
 - (void)didPressPrevious:(id)previous { YTLFIRE("YTMainAppControlsOverlayView", "didPressPrevious:");
@@ -3673,7 +3737,10 @@ void autoSkipShorts(YTPlayerViewController *self, YTSingleVideoController *video
 
     gYTLPlayer = self; // latch the live player so the queue knows a video is open
     NSString *vid = self.contentVideoID;
-    YTLLogD(YTLCatQueue, @"activate: self=%p vid=%@ expecting=%d", self, vid, gYTLExpectingQueueLoad);
+    YTLLogD(YTLCatQueue, @"activate: self=%p vid=%@ expecting=%d inline=%d", self, vid,
+            gYTLExpectingQueueLoad,
+            [self respondsToSelector:@selector(isInlinePlaybackActive)]
+                ? [(id<YTLNativeQueueChain>)self isInlinePlaybackActive] : -1);
     if ([vid isEqualToString:gYTLLastActiveVID]) return; // same video re-activating -- nothing to do
     gYTLLastActiveVID = [vid copy];
 
