@@ -19,6 +19,7 @@
  *   2911  MISCELLANEOUS (RTL formatting fix, album-cover CDN host fix)
  */
 
+#import <os/lock.h>
 #import "YTLite.h"
 #import <CommonCrypto/CommonDigest.h>
 
@@ -1570,17 +1571,105 @@ static NSMutableDictionary<NSString *, NSString *> *gYTLMetaChannel;
 // Every bug in this feature so far lived on a path nobody had exercised: the flush-on-latch
 // ordering, the frozen panel renderer, the stale-cache race, the feed auto-preview seed.
 //
-// Each marker fires ONCE per launch and prints a stable token, so a log can be diffed against the
-// known set and the answer is "these N paths were never taken" rather than a guess. Debug level,
-// so it costs nothing in release -- coverage runs use a debug-floor build, same as FLAGREAD.
+// Markers COUNT, they do not latch. The first draft latched on a static BOOL and that made it
+// blind to the one bug it was built after: the frozen panel was a rebuild running once per
+// session instead of once per add, and under a latch "ran once" and "ran once because it is
+// stuck" print the identical line. A count separates them -- and the count is also the only way
+// to see ordering, since a latched marker says nothing about the second time through.
+//
+// Markers also carry VALUES, because path coverage alone measures the wrong axis here. Six of the
+// seven bugs this feature has produced were a correct path carrying a wrong value: play-next
+// computing index 0, the verb being dropped, rows missing their title, the highlight reading a
+// racing cache. "append.accepted" tells you none of that; "append.accepted vid=X at=2 np=1 of=4"
+// tells you all of it. The first few hits print in full, then it is tally-only, so a hot path
+// cannot flood the capture.
+//
+// Debug level, so the whole mechanism -- struct, counter, string literal -- compiles out of
+// release. Gate on YTL_LOG_FLOOR in plain integers, never the enum (AGENTS.md section 9: the
+// preprocessor reads an unknown identifier as 0 and the comparison silently inverts).
 //
 // Keep the names in tools/qpathcov.py in step with these. A marker with no entry there is
 // reported as unknown rather than silently ignored, which is the failure mode that makes
 // coverage tools lie.
+#if YTL_LOG_FLOOR >= YTL_LVL_DEBUG
+
+typedef struct YTLQPathSlot {
+    const char *name;
+    unsigned long count;          // times this branch was taken this launch
+    unsigned long tallied;        // count as of the last tally line, so a flush prints only deltas
+    struct YTLQPathSlot *next;
+    BOOL linked;
+} YTLQPathSlot;
+
+static YTLQPathSlot *gYTLQPathHead = NULL;
+static os_unfair_lock gYTLQPathLock = OS_UNFAIR_LOCK_INIT;
+
+// Returns the 1-based occurrence number so the call site can decide whether to print a payload.
+// Locked rather than atomic because the list link and the bump have to agree: the meta-fetch
+// completion runs off the URLSession queue while everything else is on main.
+static unsigned long ytlQPathBump(YTLQPathSlot *slot) {
+    os_unfair_lock_lock(&gYTLQPathLock);
+    if (!slot->linked) { slot->linked = YES; slot->next = gYTLQPathHead; gYTLQPathHead = slot; }
+    unsigned long n = ++slot->count;
+    os_unfair_lock_unlock(&gYTLQPathLock);
+    return n;
+}
+
+// Build the line under the lock, emit it outside: the logger is re-entrant-guarded but there is
+// no reason to hold our lock across a file write.
+static void ytlQPathFlush(const char *why) {
+    NSMutableString *tally = [NSMutableString string];
+    os_unfair_lock_lock(&gYTLQPathLock);
+    for (YTLQPathSlot *s = gYTLQPathHead; s; s = s->next) {
+        if (s->count == s->tallied) continue;
+        [tally appendFormat:@"%s=%lu ", s->name, s->count];
+        s->tallied = s->count;
+    }
+    os_unfair_lock_unlock(&gYTLQPathLock);
+    if (tally.length) YTLLogD(YTLCatQueue, @"QPATH TALLY (%s) %@", why, tally);
+}
+
+// A sweep pulls Documents/YTLite.log while the app is still running, and a force-quit from the
+// app switcher does not deliver willTerminate -- so a tally that only fired at exit would usually
+// never be written at all. Tick it instead, and flush on background as a bonus.
+static void ytlQPathStartReporting(void) {
+    static dispatch_source_t timer;
+    if (timer) return;
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC),
+                              15 * NSEC_PER_SEC, 5 * NSEC_PER_SEC);
+    dispatch_source_set_event_handler(timer, ^{ ytlQPathFlush("tick"); });
+    dispatch_resume(timer);
+    for (NSNotificationName n in @[UIApplicationDidEnterBackgroundNotification,
+                                   UIApplicationWillTerminateNotification])
+        [NSNotificationCenter.defaultCenter addObserverForName:n object:nil queue:nil
+                                                    usingBlock:^(NSNotification *note) {
+            ytlQPathFlush(note.name.UTF8String);
+        }];
+}
+
+#define YTLQPATH_PAYLOAD_LIMIT 5
+
 #define YTLQPATH(name) do { \
-    static BOOL _ytlqpath_seen; \
-    if (!_ytlqpath_seen) { _ytlqpath_seen = YES; YTLLogD(YTLCatQueue, @"QPATH %s", name); } \
+    static YTLQPathSlot _slot = { name, 0, 0, NULL, NO }; \
+    unsigned long _n = ytlQPathBump(&_slot); \
+    if (_n <= YTLQPATH_PAYLOAD_LIMIT) YTLLogD(YTLCatQueue, @"QPATH %s #%lu", name, _n); \
 } while (0)
+
+// Same marker, with the state that makes it falsifiable.
+#define YTLQPATHV(name, fmt, ...) do { \
+    static YTLQPathSlot _slot = { name, 0, 0, NULL, NO }; \
+    unsigned long _n = ytlQPathBump(&_slot); \
+    if (_n <= YTLQPATH_PAYLOAD_LIMIT) \
+        YTLLogD(YTLCatQueue, @"QPATH %s #%lu " fmt, name, _n, ##__VA_ARGS__); \
+} while (0)
+
+#else
+#define YTLQPATH(name) ((void)0)
+#define YTLQPATHV(name, fmt, ...) ((void)0)
+#define ytlQPathStartReporting() ((void)0)
+#endif
 
 static NSMapTable<NSString *, id> *gYTLRowRenderers;
 static void ytlNativeQueueEnsurePanelVisible(void);
@@ -1616,7 +1705,7 @@ static void ytlQueueMetaFetch(NSString *videoID, void (^done)(void)) {
             // objects, so without this the row keeps its videoID forever.
             id live = [gYTLRowRenderers objectForKey:videoID];
             if (live) {
-                YTLQPATH("meta.row-updated-in-place");
+                YTLQPATHV("meta.row-updated-in-place", @"vid=%@", videoID);
                 id ts = ytlFormattedString(title);
                 if (ts) [live setValue:ts forKey:@"title"];
                 if (gYTLMetaChannel[videoID]) {
@@ -2268,6 +2357,115 @@ static id<YTLNativeQueueChain> ytlNativeQueueItems(NSString **why, id *panelOut)
     return (id<YTLNativeQueueChain>)items;
 }
 
+// ---- QUEUE STATE DUMP ------------------------------------------------------------------------
+// Four separate objects have to agree for the panel to be right: our own list, YouTube's item
+// storage, the index bookkeeping, and the renderer actually on screen. EVERY bug this feature has
+// produced was two of them disagreeing -- a list that was populated while the panel showed a
+// stale one, a highlight index pointing into a set that no longer matched. Reading one tier at a
+// time and inferring the rest is how those were missed for days.
+//
+// So: one line holding all four, emitted at each mutation point, in a FIXED schema -- every key
+// always present, placeholders when a tier is unreachable. The fixed schema is what lets the
+// delta be computed positionally instead of by eyeballing two lines next to each other, and the
+// delta is the thing that actually reads "at a glance".
+//
+// Debug level and compiled out of release entirely: this walks every row of every tier and that
+// is far too much work to leave in a shipped build.
+#if YTL_LOG_FLOOR >= YTL_LVL_DEBUG
+
+// Never put a space inside a value -- the delta tokenises on spaces.
+static NSString *ytlQJoin(NSArray<NSString *> *ids) {
+    if (!ids) return @"?";
+    NSUInteger cap = MIN(ids.count, (NSUInteger)12);
+    NSString *head = [[ids subarrayWithRange:NSMakeRange(0, cap)] componentsJoinedByString:@","];
+    return ids.count > cap ? [NSString stringWithFormat:@"%lu[%@,+%lu]", (unsigned long)ids.count,
+                              head, (unsigned long)(ids.count - cap)]
+                           : [NSString stringWithFormat:@"%lu[%@]", (unsigned long)ids.count, head];
+}
+
+// Pull the ordered ids out of a queue-items controller or a renderer contents array.
+static NSArray<NSString *> *ytlQIDsOfItems(id<YTLNativeQueueChain> items) {
+    if (![items respondsToSelector:@selector(count)]) return nil;
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    NSUInteger n = [items count];
+    for (NSUInteger i = 0; i < n; i++) {
+        id it = [items respondsToSelector:@selector(objectAtIndexedSubscript:)]
+              ? [items objectAtIndexedSubscript:i] : nil;
+        id vr = [it respondsToSelector:@selector(videoRenderer)]
+              ? [(id<YTLNativeQueueChain>)it videoRenderer] : nil;
+        NSString *vid = [vr respondsToSelector:@selector(videoId)]
+                      ? [(id<YTLNativeQueueChain>)vr videoId] : nil;
+        [out addObject:vid.length ? vid : @"?"];
+    }
+    return out;
+}
+
+static NSString *ytlQueueSnapshot(void) {
+    NSString *ours = ytlQJoin([[YTLQueueManager shared] allVideoIDs]);
+
+    NSString *why = nil; id panelOut = nil;
+    id<YTLNativeQueueChain> items = ytlNativeQueueItems(&why, &panelOut);
+    NSString *itemsDesc = items ? ytlQJoin(ytlQIDsOfItems(items))
+                                : [NSString stringWithFormat:@"none(%@)",
+                                   [(why ?: @"?") stringByReplacingOccurrencesOfString:@" "
+                                                                            withString:@"_"]];
+
+    id<YTLNativeQueueChain> qc = gYTLQueueController;
+    NSString *np  = (qc && [qc respondsToSelector:@selector(nowPlayingIndex)])
+                  ? [NSString stringWithFormat:@"%lu", (unsigned long)[qc nowPlayingIndex]] : @"?";
+    NSString *hdr = (qc && [qc respondsToSelector:@selector(offsetForHeaderItem)])
+                  ? [NSString stringWithFormat:@"%lu", (unsigned long)[qc offsetForHeaderItem]] : @"?";
+
+    id p = panelOut ?: gYTLPanelController;
+    id rend = [p respondsToSelector:@selector(playlistPanelRenderer)]
+            ? [(id<YTLNativeQueueChain>)p playlistPanelRenderer] : nil;
+    NSArray *carr = [rend respondsToSelector:@selector(contentsArray)]
+                  ? [(id<YTLNativeQueueChain>)rend contentsArray] : nil;
+    NSMutableArray<NSString *> *prows = carr ? [NSMutableArray array] : nil;
+    for (id wrap in carr) {
+        // Read it the way it is written -- by key. The wrapper is a GPBMessage whose accessors
+        // are @dynamic, so the selector is not declarable and -respondsToSelector: would lie;
+        // KVC is what the install path already uses to set this exact field. Guarded because an
+        // unknown key throws rather than returning nil.
+        id vr = nil;
+        @try { vr = [wrap valueForKey:@"playlistPanelVideoRenderer"]; } @catch (NSException *e) { }
+        NSString *vid = [vr respondsToSelector:@selector(videoId)]
+                      ? [(id<YTLNativeQueueChain>)vr videoId] : nil;
+        [prows addObject:vid.length ? vid : @"?"];
+    }
+    NSString *show = [p respondsToSelector:@selector(shouldShowPlaylist)]
+                   ? [NSString stringWithFormat:@"%d", [(id<YTLNativeQueueChain>)p shouldShowPlaylist]]
+                   : @"?";
+
+    NSString *live = (gYTLPlayer && [gYTLPlayer respondsToSelector:@selector(contentVideoID)])
+                   ? [gYTLPlayer contentVideoID] : nil;
+    if (!live.length) live = gYTLLastActiveVID;
+
+    return [NSString stringWithFormat:
+            @"ours=%@ items=%@ np=%@ hdr=%@ panel=%@ show=%@ live=%@ held=%lu",
+            ours, itemsDesc, np, hdr, prows ? ytlQJoin(prows) : @"none", show,
+            live.length ? live : @"none", (unsigned long)gYTLNativeQueuePending.count];
+}
+
+static void ytlQueueDumpState(const char *why) {
+    static NSArray<NSString *> *prev;
+    NSArray<NSString *> *cur = [ytlQueueSnapshot() componentsSeparatedByString:@" "];
+    YTLLogD(YTLCatQueue, @"QSTATE (%s) %@", why, [cur componentsJoinedByString:@" "]);
+    if (prev.count == cur.count) {
+        NSMutableString *d = [NSMutableString string];
+        for (NSUInteger i = 0; i < cur.count; i++)
+            if (![prev[i] isEqualToString:cur[i]])
+                [d appendFormat:@"%@ -> %@   ", prev[i], cur[i]];
+        if (d.length) YTLLogD(YTLCatQueue, @"QDELTA (%s) %@", why, d);
+    }
+    prev = cur;
+}
+
+#else
+#define ytlQueueDumpState(why) ((void)0)
+#endif
+
+
 // Build the protobuf a YTQueueItem is made of. videoId and navigationEndpoint are the two fields
 // that decide playback; title/byline only decide what the panel row reads. The readonly videoId
 // and navigationEndpoint in a class dump are the YTClientBindingData PROTOCOL's declarations --
@@ -2406,6 +2604,11 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
         id<YTLNativeQueueChain> p = (id<YTLNativeQueueChain>)panel;
         id pr = [[%c(YTIPlaylistPanelRenderer) alloc] init];
         NSMutableArray *contents = [NSMutableArray array];
+        // The ids in row order. Needed to ASSERT the panel rather than assume it: "it displayed"
+        // and "it displayed the right thing" are different claims and only one of them was ever
+        // being checked -- the device report was a panel that showed up with a highlight on a
+        // video that was neither playing nor ever queued.
+        NSMutableArray<NSString *> *ids = [NSMutableArray array];
         NSUInteger playingAt = NSUIntegerMax;
         // The player's own answer, with the cached global only as a fallback for when no player
         // is up yet (queueing from a cold feed).
@@ -2427,15 +2630,17 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
             // the PREVIOUS video, pointed nowPlayingIndex at its slot, and the paddle then played
             // that slot + 1 -- the video you had just finished. Reported from the device as
             // "pressing next repeated a video", and it was this, not YouTube.
-            if (live.length && [vr respondsToSelector:@selector(videoId)]
-                && [[(id<YTLNativeQueueChain>)vr videoId] isEqualToString:live])
+            NSString *rid = [vr respondsToSelector:@selector(videoId)]
+                          ? [(id<YTLNativeQueueChain>)vr videoId] : nil;
+            if (live.length && rid.length && [rid isEqualToString:live])
                 playingAt = contents.count;
+            [ids addObject:rid.length ? rid : @"?"];
             id wrap = [[%c(YTIPlaylistPanelRenderer_PlaylistPanelVideoSupportedRenderers) alloc] init];
             [wrap setValue:vr forKey:@"playlistPanelVideoRenderer"];
             [contents addObject:wrap];
         }
         if (contents.count) {
-            YTLQPATH("panel.renderer-rebuilt");
+            YTLQPATHV("panel.renderer-rebuilt", @"rows=%lu", (unsigned long)contents.count);
             [pr setValue:LOC(@"ViewQueue") forKey:@"title"];
             [pr setValue:contents forKey:@"contentsArray"];
             [p setPlaylistPanelRenderer:pr];
@@ -2446,9 +2651,40 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
             id<YTLNativeQueueChain> qc = gYTLQueueController;
             if (playingAt != NSUIntegerMax && qc
                 && [qc respondsToSelector:@selector(setNowPlayingIndex:)]) {
-                YTLQPATH("panel.nowplaying-index-set");
+                YTLQPATHV("panel.nowplaying-index-set", @"idx=%lu", (unsigned long)playingAt);
                 [qc setNowPlayingIndex:playingAt];
-            } else YTLQPATH("panel.nowplaying-unmatched");
+            } else YTLQPATHV("panel.nowplaying-unmatched", @"rows=%lu qc=%d",
+                             (unsigned long)contents.count, qc != nil);
+
+            // Something IS playing and it is not in the panel. Warn, not Debug: by section 9 this
+            // is drift -- the rows we built disagree with what the player says it is playing, and
+            // the highlight is then guaranteed to point somewhere wrong. Release-visible on
+            // purpose, because this is the shape the user reported from the device.
+            if (live.length && playingAt == NSUIntegerMax)
+                YTLLogW(YTLCatQueue, @"native-queue: %@ is playing but is not one of the %lu panel "
+                                     @"row(s) [%@] -- the highlight cannot be right",
+                        live, (unsigned long)ids.count, [ids componentsJoinedByString:@","]);
+
+            // Read the highlight BACK rather than trusting the write. Note the index may carry
+            // YouTube's header offset, so a small constant disagreement is the offset, not a bug;
+            // a row id that was never queued is a bug.
+            NSUInteger back = (qc && [qc respondsToSelector:@selector(nowPlayingIndex)])
+                            ? [qc nowPlayingIndex] : NSUIntegerMax;
+            // Compare the readback against what we WROTE, not against a row id: the index may
+            // carry YouTube's header offset, so "readback != the row I expected" would cry wolf
+            // on every single rebuild, while "I wrote N and it reads back M" is specific. If this
+            // turns out to fire constantly with a fixed delta, that delta IS the header offset
+            // and belongs in the write, not in a Warn.
+            if (playingAt != NSUIntegerMax && back != NSUIntegerMax && back != playingAt)
+                YTLLogW(YTLCatQueue, @"native-queue: wrote nowPlayingIndex %lu, reads back %lu "
+                                     @"(delta %ld) -- header offset, or the write did not land",
+                        (unsigned long)playingAt, (unsigned long)back,
+                        (long)back - (long)playingAt);
+            YTLQPATHV("panel.verify", @"rows=%lu live=%@ at=%@ readback=%@ rowAtReadback=%@",
+                      (unsigned long)ids.count, live.length ? live : @"none",
+                      playingAt == NSUIntegerMax ? @"none" : @(playingAt),
+                      back == NSUIntegerMax ? @"none" : @(back),
+                      back < ids.count ? ids[back] : @"out-of-range");
             YTLLogD(YTLCatQueue, @"native-queue: panel renderer rebuilt, %lu row(s), playing at %@"
                                  @" -> shouldShowPlaylist %d -> %d",
                     (unsigned long)contents.count,
@@ -2519,7 +2755,8 @@ static void ytlNativeQueueEnsurePanelVisible(void) {
             // back when a successful push was the question; now that the panel works it is just
             // the routine path, and leaving it at Warn drowns the real signals in a release
             // capture, which is the exact mistake §9 warns about.
-            YTLQPATH("panel.pushed");
+            YTLQPATHV("panel.pushed", @"rows=%lu", (unsigned long)after);
+            ytlQueueDumpState("after push");
             YTLLogD(YTLCatQueue, @"native-queue: PUSHED %lu row(s) to %@ -- shouldShow now %d",
                     (unsigned long)after, NSStringFromClass([upd class]), [p2 shouldShowPlaylist]);
         } @catch (NSException *e) {
@@ -2759,7 +2996,7 @@ static void ytlNativeQueueInstallEngagementPanel(const char *why) {
         if (broke || !node || ![node respondsToSelector:@selector(setPlaylist:)]) {
             // Name the link that broke. "could not set the renderer" sends the next person down
             // the whole chain by hand; naming the hop points straight at the rename.
-            YTLQPATH("install.path-broke");
+            YTLQPATHV("install.path-broke", @"at=%@", broke);
             YTLLogW(YTLCatQueue, @"panel: watch-next path broke at %@ -- the nested route to "
                                  @"singleColumnPlaylistPanelRenderer moved [%s]",
                     broke ?: @"setPlaylist:", why);
@@ -2811,13 +3048,14 @@ static void ytlNativeQueueInstallEngagementPanel(const char *why) {
                 YTLLogE(YTLCatQueue, @"panel: re-register threw %@ -- %@", e.name, e.reason);
             }
         } else {
-            YTLQPATH("install.no-watchvc");
+            YTLQPATHV("install.no-watchvc", @"wvc=%@", wvc ? NSStringFromClass([wvc class]) : @"nil");
             YTLLogW(YTLCatQueue, @"panel: installed the renderers but cannot re-register them "
                                  @"(watchVC=%@) -- the container keeps its old snapshot and the "
                                  @"FAB will still open nothing",
                     wvc ? NSStringFromClass([wvc class]) : @"nil");
         }
-        YTLQPATH("install.ok");
+        YTLQPATHV("install.ok", @"why=%s", why);
+        ytlQueueDumpState(why);
         YTLLogI(YTLCatQueue, @"panel: engagement panel installed and re-registered (%@) [%s]",
                 NSStringFromClass([built class]), why);
     } @catch (NSException *e) {
@@ -2836,14 +3074,14 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
             // No panel yet is the ordinary case (queued from the feed, nothing playing), so it
             // is Debug and the id is held for the flush. Any OTHER break is a real failure.
             if (!gYTLPanelController && [why hasPrefix:@"no playlist panel"]) {
-                YTLQPATH("append.hold-pending");
+                YTLQPATHV("append.hold-pending", @"vid=%@ next=%d", videoID, playNext);
                 if (!gYTLNativeQueuePending) gYTLNativeQueuePending = [NSMutableArray array];
                 if (!ytlPendingContains(videoID))
                     [gYTLNativeQueuePending addObject:@{@"id": videoID, @"next": @(playNext)}];
                 YTLLogD(YTLCatQueue, @"native-queue: holding %@ until a panel exists (%lu pending)",
                         videoID, (unsigned long)gYTLNativeQueuePending.count);
             } else {
-                YTLQPATH("append.chain-broken");
+                YTLQPATHV("append.chain-broken", @"at=%@", why);
                 YTLLogW(YTLCatQueue, @"native-queue: chain broken at -- %@", why);
             }
             return NO;
@@ -2884,14 +3122,14 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
         BOOL previewing = gYTLPlayer && [gYTLPlayer respondsToSelector:@selector(isInlinePlaybackActive)]
                         && [(id<YTLNativeQueueChain>)gYTLPlayer isInlinePlaybackActive];
         if (previewing) {
-            YTLQPATH("append.seed-skipped-preview");
+            YTLQPATHV("append.seed-skipped-preview", @"would-have-seeded=%@", gYTLLastActiveVID);
             YTLLogD(YTLCatQueue, @"native-queue: not seeding %@ -- it is a feed auto-preview, "
                                  @"not something being watched", gYTLLastActiveVID);
         }
         if (!previewing && before == 0 && gYTLLastActiveVID.length && ![gYTLLastActiveVID isEqualToString:videoID]) {
             id seedR = ytlBuildPanelVideoRenderer(gYTLLastActiveVID);
             id seed  = seedR ? [qi queueItemWithPlaylistPanelVideoRenderer:seedR] : nil;
-            YTLQPATH("append.seed-attempt");
+            YTLQPATHV("append.seed-attempt", @"seed=%@ for=%@", gYTLLastActiveVID, videoID);
             if (seed && [items appendQueueItem:seed]) {
                 before = [items count];
                 // ...and SAY SO. Seeding the array is only half of it: nowPlayingIndex is a
@@ -2954,8 +3192,10 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
         if (qc && [qc respondsToSelector:@selector(offsetForHeaderItem)]) hdr = [qc offsetForHeaderItem];
         if (playNext) {
             if (np < before) {
-                YTLQPATH("append.play-next-placed");
                 insertAt = MIN(np + hdr + 1, before);
+                YTLQPATHV("append.play-next-placed", @"np=%lu hdr=%lu -> at=%lu of=%lu",
+                          (unsigned long)np, (unsigned long)hdr,
+                          (unsigned long)insertAt, (unsigned long)before);
             } else {
                 // Not a real index -- the sentinel, or a queue we never seeded. Appending is the
                 // honest fallback: it still queues, it just cannot promise to be next. Warn,
@@ -2971,7 +3211,7 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
             @try {
                 [qc insertQueueItems:@[item] atIndex:insertAt];
                 ok = viaController = YES;
-                YTLQPATH("append.via-queue-controller");
+                YTLQPATHV("append.via-queue-controller", @"at=%lu", (unsigned long)insertAt);
             } @catch (NSException *e) {
                 YTLLogW(YTLCatQueue, @"native-queue: insertQueueItems:atIndex: threw %@ -- %@; "
                                      @"falling back to the items controller", e.name, e.reason);
@@ -2988,7 +3228,7 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
         // The count is the only honest proof. A method that returns YES and leaves the queue the
         // same length has not queued anything.
         if (!ok || after <= before) {
-            YTLQPATH("append.refused");
+            YTLQPATHV("append.refused", @"ret=%d %lu->%lu", ok, (unsigned long)before, (unsigned long)after);
             YTLLogW(YTLCatQueue, @"native-queue: %@ REFUSED %@ (ret=%d, count %lu -> %lu)",
                     NSStringFromClass([(id)items class]), videoID, ok,
                     (unsigned long)before, (unsigned long)after);
@@ -3028,7 +3268,9 @@ static BOOL ytlNativeQueueAppend(NSString *videoID, BOOL playNext) {
         // point, and an entry point that appears before its destination exists is precisely the
         // dead affordance this file already warns about further down.
         ytlNativeQueueInstallEngagementPanel("after insert");
-        YTLQPATH("append.accepted");
+        YTLQPATHV("append.accepted", @"vid=%@ at=%lu count=%lu", videoID, (unsigned long)insertAt,
+                  (unsigned long)after);
+        ytlQueueDumpState("after insert");
         ytlNativeQueueRevealMiniBar();      // the queue is non-empty now: let it be seen
         // Say which of the three things nowPlayingIndex is: a usable index, YouTube's sentinel
         // (or otherwise past the end), or a question we could not ask. Printing a bare number
@@ -3239,9 +3481,10 @@ static void ytlNativeQueueFlush(NSString *trigger) {
     YTLLogD(YTLCatQueue, @"native-queue: flushing %lu held video(s) (%@)",
             (unsigned long)pending.count, trigger);
     // Replay each one with the verb it was queued with, not a blanket append.
-    YTLQPATH("flush.replayed");
+    YTLQPATHV("flush.replayed", @"n=%lu (%@)", (unsigned long)pending.count, trigger);
     for (NSDictionary *e in pending)
         ytlNativeQueueAppend(e[@"id"], [e[@"next"] boolValue]);
+    ytlQueueDumpState("after flush");
 }
 
 static void ytlLatchPanel(id panel) {
@@ -3477,7 +3720,7 @@ static void ytlLatchPanel(id panel) {
         NSString *vid = [[YTLQueueManager shared] dequeue];
         YTLLogI(YTLCatQueue, @"next paddle: playing queued %@ (%lu left)",
                 vid, (unsigned long)[YTLQueueManager shared].count);
-        if (vid.length) { YTLQPATH("paddle.played-queued"); gYTLQueueEngaged = YES; ytlPlayVideoID(vid, gYTLPlayer); return; }
+        if (vid.length) { YTLQPATHV("paddle.played-queued", @"vid=%@", vid); gYTLQueueEngaged = YES; ytlQueueDumpState("paddle"); ytlPlayVideoID(vid, gYTLPlayer); return; }
     }
     // Warn, and only on an actual press: the user queued something and asked for the next one,
     // and we are about to play YouTube's pick instead. That is the feature failing to do what it
@@ -3486,7 +3729,7 @@ static void ytlLatchPanel(id panel) {
     NSUInteger pending = [YTLQueueManager shared].count;
     if (pending)
     {
-        YTLQPATH("paddle.stood-down");
+        YTLQPATHV("paddle.stood-down", @"pending=%lu", (unsigned long)pending);
         YTLLogW(YTLCatQueue, @"next paddle: %lu queued but the paddles are stood down (%@) "
                              @"-- playing YouTube's next instead",
                 (unsigned long)pending, ytlQueuePaddleStandDownReason());
@@ -6720,6 +6963,9 @@ static NSURL *newCoverURL(NSURL *originalURL) {
     // than relying on whichever hook happens to fire first.
     ytlLogRefreshSettings();
     YTLLogI(YTLCatCore, @"LibreYTLite %@ loaded", @(OS_STRINGIFY(TWEAK_VERSION)));
+
+    // Start the QPATH tally ticker. No-op in release (the macro is ((void)0) there).
+    ytlQPathStartReporting();
 
 #if defined(YTL_FLAG_DEBUG)
     // Arm the flag-crash diagnostics BEFORE any hook runs: installs the uncaught-exception
